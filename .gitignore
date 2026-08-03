@@ -1,0 +1,26 @@
+# секреты и окружение
+.env
+.venv/
+venv/
+
+# данные и логи (не публиковать)
+data/
+logs/
+tg_data/
+*.db
+*.db-journal
+storage/*.db
+
+# кэш
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# локальные JSON/бэкапы (личные)
+*.json.bak
+chat_history.json
+chat_history.txt
+user_profile.json
+leaderboard.json
+stats.txt

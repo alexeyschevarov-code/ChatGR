@@ -1,9 +1,11 @@
 import json
+import logging
 import os
 import random
 import shutil
 import sys
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 # Автотесты (ввод через pipe) не пишут в chat_history — только живой разговор
@@ -12,16 +14,72 @@ TEST_MODE = (
     or not sys.stdin.isatty()
 )
 
-# === ChatGR v0.5.5 ===
-# Монеты, дневные квесты, магазин, бустеры (2x XP / 2x монеты), Золотой статус
+# === ChatGR v0.7.0 ===
+# SQLite, КНБ, бустеры с лимитом, случайные квесты, fuzzy-темы, плагины-ответы
 
-VERSION = "0.5.5"
+VERSION = "0.7.0"
 
-HISTORY_FILE = Path(__file__).parent / "chat_history.json"
-HISTORY_TXT = Path(__file__).parent / "chat_history.txt"
-STATS_FILE = Path(__file__).parent / "stats.txt"
-PROFILE_FILE = Path(__file__).parent / "user_profile.json"
-LEADERBOARD_FILE = Path(__file__).parent / "leaderboard.json"
+BASE_DIR = Path(__file__).parent
+HISTORY_FILE = BASE_DIR / "chat_history.json"
+HISTORY_TXT = BASE_DIR / "chat_history.txt"
+STATS_FILE = BASE_DIR / "stats.txt"
+PROFILE_FILE = BASE_DIR / "user_profile.json"
+LEADERBOARD_FILE = BASE_DIR / "leaderboard.json"
+LOG_DIR = BASE_DIR / "logs"
+LOG_FILE = LOG_DIR / "chatgr_console.log"
+PLUGIN_DIR = BASE_DIR / "plugins"
+DATA_DIR = BASE_DIR / "data"
+DB_PATH = DATA_DIR / "chatgr_console.db"
+
+CHANGELOG_070 = (
+    "Что нового в 0.7.0:\n"
+    "  • SQLite (data/chatgr_console.db) + миграция из JSON\n"
+    "  • Игра «камень-ножницы-бумага» (кнб)\n"
+    "  • Бустеры на 3 награды, не навсегда\n"
+    "  • Случайные дневные квесты + недельные\n"
+    "  • Опечатки в темах (fuzzy), short-ответы в контексте\n"
+    "  • Плагины: phrases + responses\n"
+    "  • pytest: tests/test_console_070.py"
+)
+
+# Локальные модули (рядом с ChatGR.py)
+try:
+    import console_db
+    import console_fuzzy
+except ImportError:
+    console_db = None
+    console_fuzzy = None
+
+_db_conn = None
+_session_id = None
+
+
+def setup_logging():
+    """Логи в файл с ротацией; в TEST_MODE — только без шума в консоль."""
+    logger = logging.getLogger("chatgr")
+    if logger.handlers:
+        return logger
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    fmt = logging.Formatter(
+        "%(asctime)s | %(levelname)-7s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    if not TEST_MODE:
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            fh = RotatingFileHandler(
+                LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+            )
+            fh.setFormatter(fmt)
+            fh.setLevel(logging.INFO)
+            logger.addHandler(fh)
+        except OSError:
+            pass
+    return logger
+
+
+log = setup_logging()
 
 PARROT_LIMIT = 3          # сколько одинаковых фраз подряд — срабатывает защита
 RECENT_USER_MSGS = []     # последние фразы за сессию
@@ -43,23 +101,81 @@ history = []
 session_topics = set()
 session_start = datetime.now()
 
+def week_id(day=None):
+    """Ключ недели ISO: 2026-W30."""
+    if day:
+        d = datetime.strptime(day, "%Y-%m-%d")
+    else:
+        d = datetime.now()
+    y, w, _ = d.isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+# Пул дневных квестов — каждый день 3 случайных
+DAILY_QUEST_POOL = (
+    ("quiz_win", "Победить в викторине"),
+    ("guess_win", "Угадать число"),
+    ("talk_topic", "Поговорить на тему"),
+    ("rps_win", "Победить в КНБ"),
+    ("play_game", "Сыграть в любую мини-игру"),
+)
+DAILY_QUEST_LABELS = dict(DAILY_QUEST_POOL)
+
+
 def fresh_daily_quests(day=None):
-    """Новый набор дневных квестов на указанный день (YYYY-MM-DD)."""
+    """Новый набор из 3 случайных дневных квестов."""
+    day = day or datetime.now().strftime("%Y-%m-%d")
+    # детерминированный seed от даты — один и тот же набор в течение дня
+    rng = random.Random(day)
+    keys = rng.sample([k for k, _ in DAILY_QUEST_POOL], 3)
+    slots = {k: False for k in keys}
     return {
-        "date": day or datetime.now().strftime("%Y-%m-%d"),
-        "quiz_win": False,    # победа в викторине
-        "guess_win": False,   # угадал число
-        "talk_topic": False,  # поговорили на тему
-        "coins_bonus": False, # бонус за все 3 квеста
+        "date": day,
+        "slots": slots,
+        "coins_bonus": False,
+        # совместимость со старым кодом
+        "quiz_win": slots.get("quiz_win", False) if "quiz_win" in slots else None,
+        "guess_win": slots.get("guess_win", False) if "guess_win" in slots else None,
+        "talk_topic": slots.get("talk_topic", False) if "talk_topic" in slots else None,
+    }
+
+
+def fresh_weekly_quests(week=None):
+    """Недельные квесты: 3 победы в викторине, 2 угадайки, 5 тем."""
+    return {
+        "week": week or week_id(),
+        "quiz_wins": 0,
+        "guess_wins": 0,
+        "topics": 0,
+        "rewarded": False,
     }
 
 
 SHOP_ITEMS = {
-    "2x_xp": {"name": "2× XP", "cost": 30, "effect": "double_xp", "description": "Удваивает XP на следующие награды"},
-    "2x_coins": {"name": "2× Монеты", "cost": 40, "effect": "double_coins", "description": "Удваивает монеты на следующие награды"},
+    "2x_xp": {"name": "2× XP", "cost": 30, "effect": "double_xp", "description": "×2 XP на 3 награды"},
+    "2x_coins": {"name": "2× Монеты", "cost": 40, "effect": "double_coins", "description": "×2 монеты на 3 награды"},
     "golden_status": {"name": "Золотой статус", "cost": 50, "effect": "status", "description": "Золотой статус — улучшенный профиль"},
     "reset_quests": {"name": "Сброс квестов", "cost": 25, "effect": "reset_quests", "description": "Сбрасывает дневные квесты"},
+    "streak_shield": {"name": "Щит серии", "cost": 35, "effect": "streak_shield", "description": "Один раз спасает серию входов"},
+    "extra_try": {"name": "Доп. попытка", "cost": 15, "effect": "extra_try", "description": "+1 попытка в «угадай число»"},
 }
+
+# Русские и короткие имена для «купить …»
+SHOP_ALIASES = {
+    "2x_xp": "2x_xp", "2x xp": "2x_xp", "2× xp": "2x_xp", "xp": "2x_xp",
+    "2x_coins": "2x_coins", "2x coins": "2x_coins", "2× монеты": "2x_coins",
+    "2x монеты": "2x_coins", "монеты": "2x_coins",
+    "golden_status": "golden_status", "золотой статус": "golden_status", "статус": "golden_status",
+    "reset_quests": "reset_quests", "сброс квестов": "reset_quests", "сброс": "reset_quests",
+    "streak_shield": "streak_shield", "щит серии": "streak_shield", "щит": "streak_shield",
+    "extra_try": "extra_try", "доп попытка": "extra_try", "доп. попытка": "extra_try",
+    "попытка": "extra_try",
+}
+
+# Фразы из plugins/*.json — (phrase, topic); ответы topic -> [str, ...]
+PLUGIN_PHRASES = []
+PLUGIN_RESPONSES = {}
+BOOSTER_USES_DEFAULT = 3
 
 
 profile = {
@@ -75,8 +191,16 @@ profile = {
     "profile_complete": False,
     "coins": 0,
     "daily_quests": fresh_daily_quests(),
+    "weekly_quests": fresh_weekly_quests(),
     "inventory": [],
     "active_booster": None,
+    "booster_uses_left": 0,
+    "extra_guess_charges": 0,
+    "login_streak": 0,
+    "last_login_date": None,
+    "streak_shield": False,
+    "stats_games": 0,
+    "stats_rps_wins": 0,
 }
 anketa_active = False
 anketa_index = 0
@@ -106,6 +230,12 @@ ACHIEVEMENT_NAMES = {
     "xp_200": "200 XP",
     "first_guess": "Первое угаданное число",
     "topic_explorer": "Исследователь тем (5+ тем)",
+    "streak_3": "Серия 3 дня",
+    "streak_7": "Серия 7 дней",
+    "week_hero": "Герой недели (все недельные квесты)",
+    "first_rps": "Первая победа в КНБ",
+    "rps_5": "5 побед в КНБ",
+    "games_fan": "10 сыгранных мини-игр",
 }
 
 # Запуск викторины без меню «играть»
@@ -503,6 +633,16 @@ PHRASE_TO_TOPIC = [
     ("люблю рисовать", "рисование"), ("люблю футбол", "футбол"),
     ("расскажи про код", "код"), ("учусь программировать", "код"),
     ("играю на пк", "компьютер"), ("играю на телефоне", "игра"),
+    # bigrams / короткие связки (v0.6.5)
+    ("про марс", "космос"), ("на марсе", "космос"), ("чёрная дыра", "космос"),
+    ("черная дыра", "космос"), ("солнечная система", "космос"),
+    ("вторая мировая", "вв2"), ("мировая война", "вв2"),
+    ("любимый фильм", "фильм"), ("новый сериал", "сериалы"),
+    ("пишу код", "код"), ("учу питон", "код"), ("учу python", "код"),
+    ("играю в майн", "майнкрафт"), ("люблю майнкрафт", "майнкрафт"),
+    ("плохая погода", "погода"), ("хорошая погода", "погода"),
+    ("мой питомец", "животные"), ("домашний кот", "животные"),
+    ("хочу в отпуск", "путешествия"), ("поехать в", "путешествия"),
 ]
 
 PARROT_REPLIES = [
@@ -636,6 +776,7 @@ def warn_storage(message):
     """Предупреждение о проблеме с файлами — бот продолжает работать."""
     if message not in storage_warnings:
         storage_warnings.append(message)
+        log.warning(message)
         print(f"⚠ {message}")
 
 
@@ -762,17 +903,34 @@ def unlock_achievement(ach_id):
     return ACHIEVEMENT_NAMES[ach_id]
 
 
+def _consume_booster_use(kind):
+    """Списать 1 использование бустера kind ('2x_xp' / '2x_coins')."""
+    if profile.get("active_booster") != kind:
+        return
+    left = int(profile.get("booster_uses_left") or 0) - 1
+    if left <= 0:
+        profile["booster_uses_left"] = 0
+        profile["active_booster"] = None
+    else:
+        profile["booster_uses_left"] = left
+
+
 def add_xp(amount):
-    """Начисляет XP, обновляет уровень, проверяет ачивки. Текст для бота. Учитывает бустер."""
+    """Начисляет XP, обновляет уровень, проверяет ачивки. Текст для бота. Учитывает бустер (до 3 раз)."""
     if amount <= 0:
         return ""
     booster = profile.get("active_booster")
-    mult = 2 if booster == "2x_xp" else 1
+    uses = int(profile.get("booster_uses_left") or 0)
+    mult = 2 if booster == "2x_xp" and uses > 0 else 1
     effective = amount * mult
+    if mult == 2:
+        _consume_booster_use("2x_xp")
     old_level = profile.get("level_name") or "Новичок"
     profile["xp"] = int(profile.get("xp") or 0) + effective
     profile["level_name"] = level_from_xp(profile["xp"])
     notes = [f"+{effective} XP (всего {profile['xp']})"]
+    if mult == 2:
+        notes.append(f"Бустер 2× XP: осталось {profile.get('booster_uses_left') or 0}")
     if profile["level_name"] != old_level:
         notes.append(f"Новый уровень: {profile['level_name']}!")
     for thr, ach in ((50, "xp_50"), (200, "xp_200")):
@@ -784,6 +942,29 @@ def add_xp(amount):
     return "\n".join(notes)
 
 
+def _normalize_daily_quests(dq, day=None):
+    """Старые профили (quiz_win/…) → формат slots."""
+    day = day or datetime.now().strftime("%Y-%m-%d")
+    if not isinstance(dq, dict):
+        return fresh_daily_quests(day)
+    if isinstance(dq.get("slots"), dict) and dq.get("date") == day:
+        return dq
+    if dq.get("date") != day:
+        return fresh_daily_quests(day)
+    # миграция старого формата
+    slots = {}
+    for k in ("quiz_win", "guess_win", "talk_topic"):
+        if k in dq and dq[k] is not None:
+            slots[k] = bool(dq[k])
+    if not slots:
+        return fresh_daily_quests(day)
+    return {
+        "date": day,
+        "slots": slots,
+        "coins_bonus": bool(dq.get("coins_bonus")),
+    }
+
+
 def check_daily_quests():
     """
     Сбрасывает дневные квесты, если наступил новый день.
@@ -792,23 +973,147 @@ def check_daily_quests():
     """
     today = datetime.now().strftime("%Y-%m-%d")
     dq = profile.get("daily_quests")
-    if not isinstance(dq, dict) or dq.get("date") != today:
-        profile["daily_quests"] = fresh_daily_quests(today)
+    if not isinstance(dq, dict) or dq.get("date") != today or not isinstance(dq.get("slots"), dict):
+        was_reset = not isinstance(dq, dict) or dq.get("date") != today
+        profile["daily_quests"] = _normalize_daily_quests(dq, today) if isinstance(dq, dict) and dq.get("date") == today else fresh_daily_quests(today)
+        if not isinstance(profile["daily_quests"].get("slots"), dict):
+            profile["daily_quests"] = fresh_daily_quests(today)
         save_profile()
+        if was_reset:
+            log.info("Дневные квесты сброшены на %s", today)
+        return was_reset
+    return False
+
+
+def check_weekly_quests():
+    """Сбрасывает недельные квесты на новой ISO-неделе."""
+    wid = week_id()
+    wq = profile.get("weekly_quests")
+    if not isinstance(wq, dict) or wq.get("week") != wid:
+        profile["weekly_quests"] = fresh_weekly_quests(wid)
+        save_profile()
+        log.info("Недельные квесты сброшены: %s", wid)
         return True
-    base = fresh_daily_quests(today)
+    base = fresh_weekly_quests(wid)
     changed = False
     for k, v in base.items():
-        if k not in dq:
-            dq[k] = v
+        if k not in wq:
+            wq[k] = v
             changed = True
     if changed:
         save_profile()
     return False
 
 
+def bump_weekly(key, amount=1):
+    """+прогресс недельного квеста; при выполнении всех — бонус +40 монет и ачивка."""
+    check_weekly_quests()
+    wq = profile["weekly_quests"]
+    if key not in ("quiz_wins", "guess_wins", "topics"):
+        return ""
+    wq[key] = int(wq.get(key) or 0) + amount
+    save_profile()
+    notes = []
+    if (
+        int(wq.get("quiz_wins") or 0) >= 3
+        and int(wq.get("guess_wins") or 0) >= 2
+        and int(wq.get("topics") or 0) >= 5
+        and not wq.get("rewarded")
+    ):
+        wq["rewarded"] = True
+        notes.append(add_coins(40, "недельные квесты"))
+        title = unlock_achievement("week_hero")
+        if title:
+            notes.append(f"Ачивка: {title}!")
+        save_profile()
+    return "\n".join(n for n in notes if n)
+
+
+def check_login_streak():
+    """
+    Серия ежедневных входов. Бонус монет = min(streak, 7).
+    Пропуск дня сбрасывает серию, если нет streak_shield.
+    Возвращает текст для приветствия (или "").
+    """
+    today = datetime.now().strftime("%Y-%m-%d")
+    last = profile.get("last_login_date")
+    if last == today:
+        return ""
+    streak = int(profile.get("login_streak") or 0)
+    shield_note = ""
+    if last:
+        try:
+            gap = (datetime.strptime(today, "%Y-%m-%d") - datetime.strptime(last, "%Y-%m-%d")).days
+        except ValueError:
+            gap = 999
+        if gap == 1:
+            streak += 1
+        elif gap > 1:
+            if profile.get("streak_shield"):
+                profile["streak_shield"] = False
+                streak = max(1, streak)
+                shield_note = "Щит серии спас твою серию дней!"
+            else:
+                streak = 1
+        else:
+            streak = max(1, streak)
+    else:
+        streak = 1
+    profile["last_login_date"] = today
+    profile["login_streak"] = streak
+    bonus = min(streak, 7)
+    notes = []
+    if shield_note:
+        notes.append(shield_note)
+    notes.append(f"Серия входов: {streak} дн.")
+    coin_note = add_coins(bonus, f"ежедневный вход ×{streak}")
+    if coin_note:
+        notes.append(coin_note)
+    if streak >= 3:
+        title = unlock_achievement("streak_3")
+        if title:
+            notes.append(f"Ачивка: {title}!")
+    if streak >= 7:
+        title = unlock_achievement("streak_7")
+        if title:
+            notes.append(f"Ачивка: {title}!")
+    save_profile()
+    log.info("Login streak=%s, bonus=%s", streak, bonus)
+    return "\n".join(notes)
+
+
+def load_topic_plugins():
+    """Подгружает phrases + responses из plugins/*.json без правки ядра."""
+    PLUGIN_PHRASES.clear()
+    PLUGIN_RESPONSES.clear()
+    if not PLUGIN_DIR.is_dir():
+        return 0
+    count = 0
+    for path in sorted(PLUGIN_DIR.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as err:
+            log.warning("Плагин %s: %s", path.name, err)
+            continue
+        for item in data.get("phrases") or []:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                phrase, topic = str(item[0]).lower().strip(), str(item[1]).strip()
+                if phrase and topic:
+                    PLUGIN_PHRASES.append((phrase, topic))
+                    count += 1
+            elif isinstance(item, dict) and item.get("phrase") and item.get("topic"):
+                PLUGIN_PHRASES.append((str(item["phrase"]).lower().strip(), str(item["topic"]).strip()))
+                count += 1
+        for topic, replies in (data.get("responses") or {}).items():
+            if isinstance(replies, list) and replies:
+                PLUGIN_RESPONSES.setdefault(topic, []).extend(str(r) for r in replies if r)
+    if count or PLUGIN_RESPONSES:
+        log.info("Плагины: %s фраз, %s тем с ответами", count, len(PLUGIN_RESPONSES))
+    return count
+
+
 def add_coins(amount, reason=""):
-    """Начисляет монеты. Возвращает строку для ответа бота (или ""). Учитывает бустер."""
+    """Начисляет монеты. Возвращает строку для ответа бота (или ""). Учитывает бустер (до 3 раз)."""
     try:
         amount = int(amount)
     except (TypeError, ValueError):
@@ -816,8 +1121,11 @@ def add_coins(amount, reason=""):
     if amount == 0:
         return ""
     booster = profile.get("active_booster")
-    mult = 2 if booster == "2x_coins" else 1
+    uses = int(profile.get("booster_uses_left") or 0)
+    mult = 2 if booster == "2x_coins" and uses > 0 and amount > 0 else 1
     effective = amount * mult
+    if mult == 2:
+        _consume_booster_use("2x_coins")
     profile["coins"] = int(profile.get("coins") or 0) + effective
     save_profile()
     if amount > 0:
@@ -826,37 +1134,46 @@ def add_coins(amount, reason=""):
         bit = f"{effective} монет"
     if reason:
         bit += f" ({reason})"
-    return f"{bit}. Всего: {profile['coins']}."
+    extra = ""
+    if mult == 2:
+        extra = f" Бустер 2× монеты: осталось {profile.get('booster_uses_left') or 0}."
+    return f"{bit}. Всего: {profile['coins']}.{extra}"
 
 
 def complete_daily_quest(key):
     """
-    Отмечает дневной квест. Если все 3 готовы — разовый бонус +15 монет.
-    Возвращает доп. текст (бонус) или "".
+    Отмечает дневной квест (если он сегодня в slots).
+    Все 3 слота → +15 монет. Игры крутят недельный прогресс.
     """
     check_daily_quests()
     dq = profile["daily_quests"]
-    if key not in ("quiz_win", "guess_win", "talk_topic"):
+    slots = dq.get("slots")
+    if not isinstance(slots, dict):
         return ""
-    if dq.get(key):
-        return ""
-    dq[key] = True
-    save_profile()
-    if (
-        dq.get("quiz_win")
-        and dq.get("guess_win")
-        and dq.get("talk_topic")
-        and not dq.get("coins_bonus")
-    ):
+    notes = []
+    if key in slots and not slots[key]:
+        slots[key] = True
+        # legacy mirrors
+        if key in ("quiz_win", "guess_win", "talk_topic"):
+            dq[key] = True
+        save_profile()
+        if key == "quiz_win":
+            notes.append(bump_weekly("quiz_wins"))
+        elif key == "guess_win":
+            notes.append(bump_weekly("guess_wins"))
+    if slots and all(slots.values()) and not dq.get("coins_bonus"):
         dq["coins_bonus"] = True
-        return add_coins(15, "бонус: все дневные квесты")
-    return ""
+        notes.append(add_coins(15, "бонус: все дневные квесты"))
+        save_profile()
+    return "\n".join(n for n in notes if n)
 
 
 def format_daily_quests_text():
-    """Текст команды «квесты»."""
+    """Текст команды «квесты» — день (случайные) + неделя + серия."""
     check_daily_quests()
+    check_weekly_quests()
     dq = profile["daily_quests"]
+    wq = profile["weekly_quests"]
     day = dq.get("date") or datetime.now().strftime("%Y-%m-%d")
     try:
         d = datetime.strptime(day, "%Y-%m-%d")
@@ -867,23 +1184,35 @@ def format_daily_quests_text():
     def mark(done):
         return "✓" if done else "○"
 
-    lines = [
-        f"── Дневные квесты ({day_show}) ──",
+    lines = [f"── Дневные квесты ({day_show}) ──", ""]
+    slots = dq.get("slots") or {}
+    if not slots:
+        lines.append("(нет заданий — перезапусти бота)")
+    else:
+        for qid, done in slots.items():
+            label = DAILY_QUEST_LABELS.get(qid, qid)
+            lines.append(f"[{mark(done)}] {label}")
+    lines += [
         "",
-        f"[{mark(dq.get('quiz_win'))}] Победить в викторине  → +5 монет",
-        f"[{mark(dq.get('guess_win'))}] Угадать число         → +10 монет",
-        f"[{mark(dq.get('talk_topic'))}] Поговорить на тему",
+        f"── Неделя {wq.get('week', '—')} ──",
+        f"  Викторины: {int(wq.get('quiz_wins') or 0)}/3",
+        f"  Угадай число: {int(wq.get('guess_wins') or 0)}/2",
+        f"  Темы: {int(wq.get('topics') or 0)}/5",
+        "  Награда за все: +40 монет",
         "",
+        f"Серия входов: {profile.get('login_streak') or 0} дн.",
+        f"Щит серии: {'есть' if profile.get('streak_shield') else 'нет'}",
+        f"Бустер: {profile.get('active_booster') or '—'} "
+        f"(осталось {profile.get('booster_uses_left') or 0})",
         f"Монеты: {profile.get('coins') or 0}",
     ]
-    if dq.get("quiz_win") and dq.get("guess_win") and dq.get("talk_topic"):
+    if slots and all(slots.values()):
         if dq.get("coins_bonus"):
             lines.append("Все квесты дня выполнены! Бонус +15 уже получен.")
         else:
             lines.append("Все квесты дня выполнены!")
     else:
-        lines.append("Сделай все 3 — бонус +15 монет.")
-        lines.append("Квесты обновляются каждый новый день.")
+        lines.append("Сделай все 3 за день — бонус +15 монет.")
     return "\n".join(lines)
 
 
@@ -896,46 +1225,66 @@ def use_booster(key):
     return ""
 
 
+def resolve_shop_key(item_name):
+    raw = (item_name or "").strip().lower()
+    if raw in SHOP_ITEMS:
+        return raw
+    return SHOP_ALIASES.get(raw)
+
+
 def shop_buy(item_name):
     """Купить предмет из магазина."""
-    item = SHOP_ITEMS.get(item_name.lower())
+    key = resolve_shop_key(item_name)
+    item = SHOP_ITEMS.get(key) if key else None
     if not item:
-        return f"Предмет '{item_name}' не найден. Используй 'магазин' для списка."
-    if profile["coins"] < item["cost"]:
+        return f"Предмет '{item_name}' не найден. Используй «магазин» для списка."
+    if int(profile.get("coins") or 0) < item["cost"]:
         return f"Недостаточно монет. Нужно {item['cost']}."
-    profile["coins"] -= item["cost"]
+    profile["coins"] = int(profile.get("coins") or 0) - item["cost"]
     save_profile()
     msg = f"Куплено: {item['name']}"
     if item["effect"] == "double_xp":
         profile["active_booster"] = "2x_xp"
-        save_profile()
-        msg += " (2× XP)"
+        profile["booster_uses_left"] = BOOSTER_USES_DEFAULT
+        msg += f" (2× XP, {BOOSTER_USES_DEFAULT} награды)"
     elif item["effect"] == "double_coins":
         profile["active_booster"] = "2x_coins"
-        save_profile()
-        msg += " (2× Монеты)"
+        profile["booster_uses_left"] = BOOSTER_USES_DEFAULT
+        msg += f" (2× монеты, {BOOSTER_USES_DEFAULT} награды)"
     elif item["effect"] == "status":
-        if "Золотой статус" not in profile["inventory"]:
-            profile["inventory"].append("Золотой статус")
-            save_profile()
+        inv = profile.setdefault("inventory", [])
+        if "Золотой статус" not in inv:
+            inv.append("Золотой статус")
         msg += " (Золотой статус)"
     elif item["effect"] == "reset_quests":
         profile["daily_quests"] = fresh_daily_quests()
-        save_profile()
-        msg += " (квесты сброшены)"
+        msg += " (дневные квесты сброшены)"
+    elif item["effect"] == "streak_shield":
+        profile["streak_shield"] = True
+        msg += " (щит серии активен)"
+    elif item["effect"] == "extra_try":
+        profile["extra_guess_charges"] = int(profile.get("extra_guess_charges") or 0) + 1
+        msg += " (+1 попытка в угадайке, запас: {})".format(profile["extra_guess_charges"])
+    save_profile()
+    log.info("Покупка: %s (осталось %s монет)", key, profile["coins"])
     return msg
 
 
 def shop_command():
     """Список магазина."""
-    lines = ["── Магазин ChatGR ──", ""]
-    lines.append("1. 2× XP — 30 монет")
-    lines.append("2. 2× Монеты — 40 монет")
-    lines.append("3. Золотой статус — 50 монет")
-    lines.append("4. Сброс квестов — 25 монет")
-    lines.append("")
-    lines.append(f"Монеты: {profile.get('coins') or 0}")
-    lines.append("Напиши «купить 2x_xp» или «купить Золотой статус»")
+    lines = [
+        "── Магазин ChatGR ──",
+        "",
+        "1. 2× XP — 30        (3 награды)",
+        "2. 2× Монеты — 40    (3 награды)",
+        "3. Золотой статус — 50",
+        "4. Сброс квестов — 25",
+        "5. Щит серии — 35",
+        "6. Доп. попытка — 15 (угадай число)",
+        "",
+        f"Монеты: {profile.get('coins') or 0}",
+        "Пример: купить 2x_xp | купить доп попытка",
+    ]
     return "\n".join(lines)
 
 
@@ -1008,27 +1357,66 @@ def format_leaderboard_text():
     return "\n".join(lines)
 
 
+def get_db():
+    """Ленивое подключение к SQLite (консоль)."""
+    global _db_conn
+    if console_db is None:
+        return None
+    if TEST_MODE:
+        return None
+    if _db_conn is None:
+        try:
+            _db_conn = console_db.connect(DB_PATH)
+        except Exception as err:
+            warn_storage(f"SQLite недоступна: {err}")
+            return None
+    return _db_conn
+
+
 def load_profile():
     global profile
     if TEST_MODE:
         check_daily_quests()
+        check_weekly_quests()
         return
-    data = load_json_with_backup(
-        PROFILE_FILE,
-        "Профиль повреждён — начинаем с пустого user_profile.json.",
-    )
+    data = None
+    conn = get_db()
+    if conn and console_db:
+        try:
+            mig = console_db.migrate_json_files(
+                conn, PROFILE_FILE, HISTORY_FILE, ACHIEVEMENT_NAMES
+            )
+            if mig.get("migrated"):
+                log.info("Миграция JSON → SQLite выполнена")
+            data = console_db.load_profile_data(conn)
+        except Exception as err:
+            warn_storage(f"Чтение SQLite профиля: {err}")
+    if not data:
+        data = load_json_with_backup(
+            PROFILE_FILE,
+            "Профиль повреждён — начинаем с пустого user_profile.json.",
+        )
     if data:
         for key in list(profile.keys()):
             if key in data:
                 profile[key] = data[key]
     if not isinstance(profile.get("achievements"), list):
         profile["achievements"] = []
+    if not isinstance(profile.get("inventory"), list):
+        profile["inventory"] = []
     profile["xp"] = int(profile.get("xp") or 0)
     profile["coins"] = int(profile.get("coins") or 0)
+    profile["login_streak"] = int(profile.get("login_streak") or 0)
+    profile["streak_shield"] = bool(profile.get("streak_shield"))
+    profile["booster_uses_left"] = int(profile.get("booster_uses_left") or 0)
+    profile["extra_guess_charges"] = int(profile.get("extra_guess_charges") or 0)
     if not isinstance(profile.get("daily_quests"), dict):
         profile["daily_quests"] = fresh_daily_quests()
+    if not isinstance(profile.get("weekly_quests"), dict):
+        profile["weekly_quests"] = fresh_weekly_quests()
     profile["level_name"] = level_from_xp(profile["xp"])
     check_daily_quests()
+    check_weekly_quests()
 
 
 def save_profile():
@@ -1038,12 +1426,19 @@ def save_profile():
     if name:
         data["name"] = name
     data["level_name"] = level_from_xp(int(profile.get("xp") or 0))
+    data["_achievement_names"] = ACHIEVEMENT_NAMES
     try:
         with open(PROFILE_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         backup_file(PROFILE_FILE)
     except OSError as err:
         warn_storage(f"Не удалось сохранить профиль: {err}")
+    conn = get_db()
+    if conn and console_db:
+        try:
+            console_db.save_profile_data(conn, data)
+        except Exception as err:
+            warn_storage(f"SQLite профиль: {err}")
 
 
 def format_profile_text():
@@ -1061,13 +1456,21 @@ def format_profile_text():
     lines.append(f"XP: {profile.get('xp') or 0}")
     lines.append(f"Уровень: {profile.get('level_name') or 'Новичок'}")
     lines.append(f"Монеты: {profile.get('coins') or 0}")
+    lines.append(f"Серия входов: {profile.get('login_streak') or 0} дн.")
+    lines.append(f"Щит серии: {'есть' if profile.get('streak_shield') else 'нет'}")
     booster = profile.get("active_booster") or "—"
-    lines.append(f"Активный бустер: {booster}")
+    uses = profile.get("booster_uses_left") or 0
+    lines.append(f"Активный бустер: {booster} (осталось {uses})")
+    lines.append(f"Запас попыток (угадайка): {profile.get('extra_guess_charges') or 0}")
     inv = profile.get("inventory") or []
     lines.append(f"Инвентарь: {', '.join(inv) or 'пусто'}")
+    if "Золотой статус" in inv:
+        lines.append("★ Золотой статус активен")
+    lines.append(f"Мини-игр сыграно: {profile.get('stats_games') or 0}")
+    lines.append(f"Побед КНБ: {profile.get('stats_rps_wins') or 0}")
     ach = profile.get("achievements") or []
     lines.append(f"Ачивки: {len(ach)} (напиши «достижения»)")
-    lines.append("Квесты дня: напиши «квесты»")
+    lines.append("Квесты: напиши «квесты» (день + неделя)")
     soft = ("favorite_game", "hobby", "favorite_topic", "age", "favorite_color", "game_platform")
     if not any(profile.get(k) for k in soft):
         lines.append("")
@@ -1190,30 +1593,116 @@ def is_quiz_command(user_input):
     return any(p in user_input for p in QUIZ_START_PHRASES)
 
 
+def note_game_played():
+    profile["stats_games"] = int(profile.get("stats_games") or 0) + 1
+    notes = [complete_daily_quest("play_game")]
+    if profile["stats_games"] >= 10:
+        title = unlock_achievement("game_fan")
+        if title:
+            notes.append(f"Ачивка: {title}!")
+    save_profile()
+    return "\n".join(n for n in notes if n)
+
+
 def start_game_menu(user_input):
     text = (
         "── Мини-игры ChatGR ──\n\n"
         "  1. угадай число — число от 1 до 100\n"
-        "  2. викторина — 5 вопросов (или сразу: «викторина» / «квиз»)\n"
-        "  3. стоп — вернуться в чат\n\n"
-        "Меню не обязательно: «викторина», «квиз», «угадай число» запускают игру сразу."
+        "  2. викторина — 5 вопросов («викторина» / «квиз»)\n"
+        "  3. кнб — камень-ножницы-бумага (3 раунда)\n"
+        "  4. стоп — вернуться в чат\n\n"
+        "Сразу: «викторина», «угадай число», «кнб»."
     )
     bot_reply(text, user_input)
 
 
 def start_guess_game(user_input):
     global game_state
+    extra = int(profile.get("extra_guess_charges") or 0)
+    max_a = 10 + extra
+    if extra:
+        profile["extra_guess_charges"] = 0
+        save_profile()
     game_state = {
         "type": "guess",
         "secret": random.randint(1, 100),
         "attempts": 0,
-        "max_attempts": 10,
+        "max_attempts": max_a,
     }
+    note_game_played()
     bot_reply(
-        "Загадал число от 1 до 100. У тебя 10 попыток.\n"
+        f"Загадал число от 1 до 100. У тебя {max_a} попыток.\n"
         "Пиши число. «стоп» — выйти из игры.",
         user_input,
     )
+
+
+def rps_beats(a, b):
+    """True если a побеждает b."""
+    wins = {("камень", "ножницы"), ("ножницы", "бумага"), ("бумага", "камень")}
+    return (a, b) in wins
+
+
+def start_rps_game(user_input):
+    global game_state
+    game_state = {"type": "rps", "round": 0, "wins": 0, "max_rounds": 3}
+    note_game_played()
+    bot_reply(
+        "Камень-ножницы-бумага — 3 раунда!\n"
+        "Пиши: камень / ножницы / бумага (или 1/2/3).\n"
+        "«стоп» — выйти.",
+        user_input,
+    )
+
+
+def handle_rps_input(user_input):
+    global game_state
+    aliases = {
+        "1": "камень", "камень": "камень", "к": "камень", "rock": "камень",
+        "2": "ножницы", "ножницы": "ножницы", "н": "ножницы", "scissors": "ножницы",
+        "3": "бумага", "бумага": "бумага", "б": "бумага", "paper": "бумага",
+    }
+    choice = aliases.get(user_input.strip().lower())
+    if not choice:
+        bot_reply("Напиши: камень, ножницы или бумага (1/2/3).", user_input)
+        return True
+    bot_choice = random.choice(["камень", "ножницы", "бумага"])
+    game_state["round"] += 1
+    if choice == bot_choice:
+        result = f"Ничья! Оба: {choice}."
+    elif rps_beats(choice, bot_choice):
+        game_state["wins"] += 1
+        result = f"Ты: {choice}. Я: {bot_choice}. Ты выиграл раунд!"
+    else:
+        result = f"Ты: {choice}. Я: {bot_choice}. Я выиграл раунд."
+    if game_state["round"] >= game_state["max_rounds"]:
+        wins = game_state["wins"]
+        game_state = None
+        parts = [result, f"\nИтог: твои победы — {wins} из 3."]
+        if wins >= 2:
+            parts.append(add_xp(12))
+            parts.append(add_coins(8, "победа в КНБ"))
+            parts.append(complete_daily_quest("rps_win"))
+            profile["stats_rps_wins"] = int(profile.get("stats_rps_wins") or 0) + 1
+            t = unlock_achievement("first_rps")
+            if t:
+                parts.append(f"Ачивка: {t}!")
+            if profile["stats_rps_wins"] >= 5:
+                t = unlock_achievement("rps_5")
+                if t:
+                    parts.append(f"Ачивка: {t}!")
+            save_profile()
+        else:
+            parts.append(add_xp(3))
+            parts.append("Нужно 2 из 3 — попробуй ещё: «кнб».")
+        bot_reply("\n".join(p for p in parts if p), user_input)
+        return True
+    bot_reply(
+        f"{result}\nРаунд {game_state['round']}/{game_state['max_rounds']}. "
+        f"Твои победы: {game_state['wins']}.",
+        user_input,
+    )
+    return True
 
 
 def stop_game(user_input):
@@ -1231,6 +1720,7 @@ def start_quiz_game(user_input):
         "index": 0,
         "score": 0,
     }
+    note_game_played()
     first = questions[0]["q"]
     bot_reply(
         f"Викторина ChatGR — {len(questions)} вопросов!\n"
@@ -1315,6 +1805,8 @@ def handle_game_input(user_input):
         return True
     if game_state["type"] == "quiz":
         return handle_quiz_input(user_input)
+    if game_state["type"] == "rps":
+        return handle_rps_input(user_input)
     if game_state["type"] != "guess":
         stop_game(user_input)
         return True
@@ -1463,7 +1955,7 @@ def save_stats_file():
 
 
 def save_history():
-    """Сохраняет JSON и текстовый журнал."""
+    """Сохраняет JSON, SQLite и текстовый журнал."""
     if TEST_MODE:
         return
     data = {
@@ -1487,6 +1979,12 @@ def save_history():
         save_profile()
     except OSError as err:
         warn_storage(f"Не удалось сохранить chat_history.json: {err}")
+    conn = get_db()
+    if conn and console_db:
+        try:
+            console_db.replace_messages(conn, history[-500:])
+        except Exception as err:
+            warn_storage(f"SQLite история: {err}")
 
 
 def add_message(user_text, bot_text, topic=None):
@@ -1520,15 +2018,22 @@ def set_topic(topic):
             if title:
                 notes.append(f"Ачивка: {title}!")
                 save_profile()
+    # Недельный счётчик тем — за каждую новую тему в сессии
+    if is_new_topic:
+        notes.append(bump_weekly("topics"))
     quest_note = complete_daily_quest("talk_topic")
     if quest_note:
         notes.append(quest_note)
-    return "\n".join(notes)
+    return "\n".join(n for n in notes if n)
 
 
 def pick_response(key, pool):
-    """Выбирает ответ, стараясь не повторять предыдущий (бот не попугай)."""
-    options = pool[key]
+    """Выбирает ответ, стараясь не повторять предыдущий; + ответы из плагинов."""
+    options = list(pool.get(key) or [])
+    if key in PLUGIN_RESPONSES:
+        options = options + list(PLUGIN_RESPONSES[key])
+    if not options:
+        return "Расскажи подробнее!"
     last = LAST_BOT_ANSWERS.get(key)
     available = [o for o in options if o != last] or options
     choice = random.choice(available)
@@ -1585,7 +2090,15 @@ def words_match_root(words, root):
     return any(word.startswith(root) for word in words)
 
 
+def extract_bigrams(words):
+    """Пары соседних слов: ['про', 'космос'] → ['про космос']."""
+    if len(words) < 2:
+        return []
+    return [f"{words[i]} {words[i + 1]}" for i in range(len(words) - 1)]
+
+
 def find_topic(user_input, words):
+    """Темы: фразы → bigrams → корни → fuzzy-опечатки."""
     age_hints = (
         "когда ты родился", "когда родился", "когда ты появился",
         "когда появился", "когда создан", "когда тебя создали",
@@ -1593,13 +2106,26 @@ def find_topic(user_input, words):
     )
     if ("сколько" in words and "лет" in words) or any(h in user_input for h in age_hints):
         return "возраст"
-    for phrase, topic in sorted(PHRASE_TO_TOPIC, key=lambda x: len(x[0]), reverse=True):
-        if phrase in user_input:
+
+    phrase_pool = list(PHRASE_TO_TOPIC) + list(PLUGIN_PHRASES)
+    for phrase, topic in sorted(phrase_pool, key=lambda x: len(x[0]), reverse=True):
+        if phrase and phrase in user_input:
             return topic
+
+    for bigram in extract_bigrams(words):
+        for phrase, topic in phrase_pool:
+            if bigram == phrase or (len(phrase) >= 5 and bigram in phrase):
+                return topic
+
     for topic, roots in topic_roots:
         for root in roots:
             if words_match_root(words, root):
                 return topic
+
+    if console_fuzzy is not None:
+        fuzzy = console_fuzzy.fuzzy_topic_from_words(words, topic_roots)
+        if fuzzy:
+            return fuzzy
     return None
 
 
@@ -1633,17 +2159,19 @@ def build_help_text():
         "  режим [обычный|весёлый|мемный|сарказм] — стиль общения",
         "  анкета / мой профиль — личные интересы",
         "  достижения / рекорды — XP, ачивки, лучшие игры",
-        "  квесты — дневные задания и монеты",
-        "  магазин / shop — магазин с бустерами",
-        "  викторина / квиз — сразу игра (меню не нужно)",
-        "  угадай число | играть — меню мини-игр",
+        "  квесты — случайные дневные + недельные, серия",
+        "  магазин — бустеры (3×), щит, доп. попытка",
+        "  викторина | угадай число | кнб — мини-игры",
+        "  играть — меню игр",
+        "  что нового — changelog 0.7.0",
         "  помощь — этот список",
         "  сброс имени / очистить историю / сброс профиля",
         "  пока — выход",
         "",
-        f"Всего тем: {total}. Память: «ещё» или «продолжи».",
-        "Файлы: chat_history.txt, stats.txt, user_profile.json, leaderboard.json",
-        "Пасхалка: попробуй написать «тигр»…",
+        f"Всего тем: {total}. Short-ответы («да», «ок») продолжают тему.",
+        "Плагины: plugins/*.json (phrases + responses)",
+        "Данные: JSON + data/chatgr_console.db | лог: logs/",
+        "Пасхалка: «тигр»…",
     ]
     return "\n".join(lines)
 
@@ -1653,7 +2181,7 @@ def build_stats_text():
         f"── Статистика ChatGR v{VERSION} ──\n\n"
         f"Режим общения: {CHARACTER_LABELS.get(character, character)}\n"
         f"XP: {profile.get('xp') or 0} | Уровень: {profile.get('level_name') or 'Новичок'} | "
-        f"Монеты: {profile.get('coins') or 0}\n\n"
+        f"Монеты: {profile.get('coins') or 0} | Серия: {profile.get('login_streak') or 0} дн.\n\n"
         f"За эту сессию:\n"
         f"  Сообщений: {session_messages}\n"
         f"  Длительность: {format_duration(session_start, datetime.now())}\n"
@@ -1694,6 +2222,8 @@ def show_recent_history(user_input="история"):
 
 
 # === СТАРТ ===
+log.info("Запуск ChatGR v%s (TEST_MODE=%s)", VERSION, TEST_MODE)
+load_topic_plugins()
 load_history()
 load_profile()
 load_leaderboard()
@@ -1702,11 +2232,23 @@ if name and not profile.get("name"):
 if not TEST_MODE:
     save_txt_log()
     save_stats_file()
+    _conn = get_db()
+    if _conn and console_db:
+        try:
+            _session_id = console_db.start_session(_conn, VERSION)
+        except Exception as err:
+            log.warning("session start: %s", err)
+
+streak_msg = ""
+if not TEST_MODE:
+    streak_msg = check_login_streak()
 
 print(f"=== ChatGR v{VERSION} ===")
-print("Команды: статистика | история | тема | режим | анкета | квесты | магазин / shop | викторина | угадай число | рекорды | помощь | пока")
-print("Фишки: XP, монеты, дневные квесты, магазин, бустеры, ачивки, .bak при сбое файлов")
-print("Память: «ещё» или «продолжи» — продолжит тему\n")
+print(CHANGELOG_070)
+print()
+print("Команды: помощь | квесты | магазин | викторина | угадай число | кнб | что нового | пока")
+print("Фишки: SQLite, КНБ, бустеры×3, случайные квесты, fuzzy-темы, плагины-ответы")
+print("Память: «ещё» / «продолжи» / короткие «да» «ок» при активной теме\n")
 
 if name:
     greet = f"С возвращением, {name}!"
@@ -1720,12 +2262,23 @@ if name:
         greet += f" Режим: {CHARACTER_LABELS[character]}."
     if profile.get("xp"):
         greet += f" Уровень: {profile.get('level_name', 'Новичок')} ({profile['xp']} XP)."
+    if profile.get("login_streak"):
+        greet += f" Серия: {profile['login_streak']} дн."
+    if streak_msg:
+        greet += f"\n{streak_msg}"
     print(f"Бот: {greet}\n")
+elif streak_msg:
+    print(f"Бот: {streak_msg}\n")
 
 while True:
     try:
         user_input = input("Ты: ").lower().strip()
     except (EOFError, KeyboardInterrupt):
+        if not TEST_MODE and console_db and _session_id:
+            try:
+                console_db.end_session(get_db(), _session_id, session_messages)
+            except Exception:
+                pass
         print("\nБот: До встречи! 👋")
         break
     session_messages += 1
@@ -1753,6 +2306,11 @@ while True:
     if "пока" in user_input or user_input == "выход":
         bye = f"До встречи{', ' + name if name else ''}! Было приятно пообщаться. 👋"
         bot_reply(bye, user_input)
+        if not TEST_MODE and console_db and _session_id:
+            try:
+                console_db.end_session(get_db(), _session_id, session_messages)
+            except Exception:
+                pass
         break
 
     if "статистика" in user_input:
@@ -1781,6 +2339,17 @@ while True:
 
     if user_input in ("помощь", "команды", "что ты умеешь", "темы"):
         bot_reply(build_help_text(), user_input)
+        continue
+
+    if user_input in ("что нового", "changelog", "новости версии", "что нового в 0.7"):
+        bot_reply(CHANGELOG_070, user_input)
+        continue
+
+    # Короткие ответы продолжают последнюю тему
+    if user_input in SHORT_CONTEXT_REPLIES and last_topic and last_topic in responses:
+        label = TOPIC_NAMES.get(last_topic, last_topic)
+        extra = pick_response(last_topic, get_active_responses())
+        bot_reply(f"Ок, продолжаем про {label}. {extra}", user_input, topic=last_topic)
         continue
 
     mode_cmd = parse_character_command(user_input)
@@ -1839,11 +2408,23 @@ while True:
             "profile_complete": False,
             "coins": 0,
             "daily_quests": fresh_daily_quests(),
+            "weekly_quests": fresh_weekly_quests(),
             "inventory": [],
             "active_booster": None,
+            "booster_uses_left": 0,
+            "extra_guess_charges": 0,
+            "login_streak": 0,
+            "last_login_date": None,
+            "streak_shield": False,
+            "stats_games": 0,
+            "stats_rps_wins": 0,
         })
         save_profile()
-        bot_reply("Профиль очищен (включая XP, монеты, инвентарь и бустеры). Напиши «анкета» — заполним заново.", user_input)
+        bot_reply(
+            "Профиль очищен (XP, монеты, квесты, серия, инвентарь, бустеры). "
+            "Напиши «анкета» — заполним заново.",
+            user_input,
+        )
         continue
 
     # Викторина и число — сразу, без обязательного меню
@@ -1853,6 +2434,10 @@ while True:
 
     if user_input in ("угадай число", "угадай"):
         start_guess_game(user_input)
+        continue
+
+    if user_input in ("кнб", "камень ножницы бумага", "камень-ножницы-бумага", "rps"):
+        start_rps_game(user_input)
         continue
 
     if user_input in ("играть", "мини-игра", "меню игр", "игра", "игры"):
