@@ -1,5 +1,5 @@
 """
-SQLite-хранилище консольного ChatGR 0.7.0.
+SQLite-хранилище консольного ChatGR 0.7.x.
 Таблицы: profile, messages, achievements, sessions, meta.
 JSON остаётся зеркалом/бэкапом; миграция — один раз при пустой БД.
 """
@@ -193,5 +193,5 @@ def migrate_json_files(
         result["migrated"] = True
 
     meta_set(conn, "migrated_at", datetime.now().isoformat(timespec="seconds"))
-    meta_set(conn, "schema_version", "0.7.0")
+    meta_set(conn, "schema_version", "0.7.5")
     return result

@@ -1,4 +1,4 @@
-"""Нечёткое сопоставление слов для find_topic (консоль ChatGR 0.7.0)."""
+"""Нечёткое сопоставление слов для find_topic (консоль ChatGR 0.7.x)."""
 from __future__ import annotations
 
 

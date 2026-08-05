@@ -14,10 +14,10 @@ TEST_MODE = (
     or not sys.stdin.isatty()
 )
 
-# === ChatGR v0.7.0 ===
-# SQLite, КНБ, бустеры с лимитом, случайные квесты, fuzzy-темы, плагины-ответы
+# === ChatGR v0.7.5 ===
+# Scoring find_topic + всё из 0.7.0 (SQLite, КНБ, квесты, магазин)
 
-VERSION = "0.7.0"
+VERSION = "0.7.5"
 
 BASE_DIR = Path(__file__).parent
 HISTORY_FILE = BASE_DIR / "chat_history.json"
@@ -32,14 +32,15 @@ DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "chatgr_console.db"
 
 CHANGELOG_070 = (
-    "Что нового в 0.7.0:\n"
+    "Что нового в 0.7.5:\n"
+    "  • Умный find_topic: scoring (фразы / биграммы / синонимы / корни / fuzzy)\n"
+    "  • Выбор лучшей темы по баллам, если кандидатов несколько\n"
+    "\n"
+    "Из 0.7.0:\n"
     "  • SQLite (data/chatgr_console.db) + миграция из JSON\n"
     "  • Игра «камень-ножницы-бумага» (кнб)\n"
-    "  • Бустеры на 3 награды, не навсегда\n"
-    "  • Случайные дневные квесты + недельные\n"
-    "  • Опечатки в темах (fuzzy), short-ответы в контексте\n"
-    "  • Плагины: phrases + responses\n"
-    "  • pytest: tests/test_console_070.py"
+    "  • Бустеры на 3 награды, случайные дневные + недельные квесты\n"
+    "  • Плагины: phrases + responses, pytest"
 )
 
 # Локальные модули (рядом с ChatGR.py)
@@ -2097,8 +2098,103 @@ def extract_bigrams(words):
     return [f"{words[i]} {words[i + 1]}" for i in range(len(words) - 1)]
 
 
+# Баллы для scoring find_topic (консоль)
+_SCORE_PHRASE = 100
+_SCORE_BIGRAM = 75
+_SCORE_SYNONYM = 70
+_SCORE_ROOT = 40
+_SCORE_FUZZY = 15
+
+# Синонимы тем (дополнение к topic_roots / PHRASE_TO_TOPIC)
+_TOPIC_SYNONYMS = {
+    "космос": ("вселенная", "галактика", "марс", "юпитер", "nasa", "мкс"),
+    "код": ("кодинг", "программирование", "разработка", "скриптик"),
+    "игра": ("гейминг", "геймер", "плей", "игровой"),
+    "майнкрафт": ("майн", "кубики", "крафт"),
+    "фильм": ("кино", "кинотеатр", "блокбастер"),
+    "сериалы": ("сериалчик", "нетфликс", "netflix"),
+    "еда": ("кушать", "перекус", "завтрак", "ужин"),
+    "футбол": ("гол", "чемпионат"),
+    "животные": ("кот", "пёс", "пес", "щенок", "котёнок"),
+    "музыка": ("песня", "трек", "альбом", "концерт"),
+}
+
+
+def _levenshtein(a, b):
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(cur[j - 1] + 1, prev[j] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def score_topics(user_input, words=None):
+    """Считает {тема: баллы}. Совместимо с PHRASE_TO_TOPIC, topic_roots, PLUGIN_PHRASES."""
+    text = (user_input or "").lower().strip()
+    words = [w for w in (words if words is not None else text.split()) if w]
+    phrases = list(PHRASE_TO_TOPIC) + list(PLUGIN_PHRASES)
+    scores = {}
+
+    def bump(topic, pts):
+        if topic and pts > 0:
+            scores[topic] = scores.get(topic, 0) + pts
+
+    for phrase, topic in phrases:
+        if phrase and phrase in text:
+            bump(topic, _SCORE_PHRASE + min(len(phrase), 20))
+
+    for bigram in extract_bigrams(words):
+        for phrase, topic in phrases:
+            if not phrase:
+                continue
+            if bigram == phrase:
+                bump(topic, _SCORE_BIGRAM)
+            elif len(phrase) >= 5 and bigram in phrase:
+                bump(topic, _SCORE_BIGRAM - 10)
+
+    for topic, syns in _TOPIC_SYNONYMS.items():
+        for syn in syns:
+            if syn in text or syn in words:
+                bump(topic, _SCORE_SYNONYM)
+                break
+
+    for topic, roots in topic_roots:
+        for root in roots:
+            if root and any(w.startswith(root) for w in words):
+                bump(topic, _SCORE_ROOT)
+                break
+
+    for word in words:
+        if len(word) < 4:
+            continue
+        for topic, roots in topic_roots:
+            hit = False
+            for root in roots:
+                if len(root) < 4 or word.startswith(root):
+                    continue
+                if _levenshtein(word[: len(root)], root) <= 1 or _levenshtein(word, root) <= 1:
+                    bump(topic, _SCORE_FUZZY)
+                    hit = True
+                    break
+            if hit:
+                break
+
+    return scores
+
+
 def find_topic(user_input, words):
-    """Темы: фразы → bigrams → корни → fuzzy-опечатки."""
+    """
+    Темы со scoring: точная фраза > биграмма > синоним > корень > fuzzy.
+    При нескольких кандидатах побеждает максимальный балл.
+    """
     age_hints = (
         "когда ты родился", "когда родился", "когда ты появился",
         "когда появился", "когда создан", "когда тебя создали",
@@ -2107,26 +2203,13 @@ def find_topic(user_input, words):
     if ("сколько" in words and "лет" in words) or any(h in user_input for h in age_hints):
         return "возраст"
 
-    phrase_pool = list(PHRASE_TO_TOPIC) + list(PLUGIN_PHRASES)
-    for phrase, topic in sorted(phrase_pool, key=lambda x: len(x[0]), reverse=True):
-        if phrase and phrase in user_input:
-            return topic
-
-    for bigram in extract_bigrams(words):
-        for phrase, topic in phrase_pool:
-            if bigram == phrase or (len(phrase) >= 5 and bigram in phrase):
-                return topic
-
-    for topic, roots in topic_roots:
-        for root in roots:
-            if words_match_root(words, root):
-                return topic
-
-    if console_fuzzy is not None:
-        fuzzy = console_fuzzy.fuzzy_topic_from_words(words, topic_roots)
-        if fuzzy:
-            return fuzzy
-    return None
+    scores = score_topics(user_input, words)
+    if not scores:
+        return None
+    topic, points = max(scores.items(), key=lambda kv: (kv[1], len(kv[0])))
+    if points < _SCORE_FUZZY:
+        return None
+    return topic
 
 
 def find_mood(words):
@@ -2163,7 +2246,7 @@ def build_help_text():
         "  магазин — бустеры (3×), щит, доп. попытка",
         "  викторина | угадай число | кнб — мини-игры",
         "  играть — меню игр",
-        "  что нового — changelog 0.7.0",
+        "  что нового — changelog 0.7.5",
         "  помощь — этот список",
         "  сброс имени / очистить историю / сброс профиля",
         "  пока — выход",
