@@ -1,4 +1,4 @@
-"""Модульные тесты ядра консольного ChatGR 0.7.5."""
+"""Модульные тесты ядра консольного ChatGR 0.8.0."""
 from __future__ import annotations
 
 import importlib.util
@@ -30,7 +30,7 @@ def bot():
 
 
 def test_version(bot):
-    assert bot["VERSION"] == "0.7.5"
+    assert bot["VERSION"] == "0.8.0"
 
 
 def test_add_xp_and_booster(bot):

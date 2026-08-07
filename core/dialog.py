@@ -28,6 +28,7 @@ from chatgr.core.content import (
 from chatgr.core.games import GuessGame, QuizGame, start_guess, start_quiz
 from chatgr.core.topics import find_mood, find_topic
 from chatgr.core.xp import add_xp, level_from_xp, xp_to_next
+from chatgr.core import brain as brain_mod
 
 
 @dataclass
@@ -49,6 +50,13 @@ def default_state() -> dict[str, Any]:
         "name": None,
         "recent_msgs": [],
         "topic_counts": {},
+        "entities": {
+            "mood": None,
+            "mentioned_game": None,
+            "mentioned_tank": None,
+            "boredom": False,
+            "last_user_snippet": None,
+        },
     }
 
 
@@ -135,12 +143,17 @@ class DialogEngine:
         last_answers = last_answers if last_answers is not None else {}
         user_input = (user_input or "").lower().strip()
         words = user_input.split()
+        state = brain_mod.ensure_state_brain(state)
 
         recent = list(state.get("recent_msgs") or [])
         recent.append(user_input)
-        if len(recent) > 10:
-            recent = recent[-10:]
+        if len(recent) > 8:
+            recent = recent[-8:]
         state["recent_msgs"] = recent
+
+        if user_input:
+            extracted = brain_mod.extract_entities(user_input, words, profile)
+            brain_mod.merge_entities(state, extracted)
 
         if not user_input:
             return DialogResult("Напиши хоть что-нибудь!", state, profile)
@@ -231,14 +244,24 @@ class DialogEngine:
                 state["name"] = rest.split()[0].capitalize()
                 return DialogResult(f"Приятно, {state['name']}! Запомнил.", state, profile)
 
+        # if-then (скука + настроение и т.п.)
+        rule = brain_mod.mini_rules(user_input, words, state)
+        if rule:
+            return DialogResult(rule, state, profile, topic=state.get("last_topic"))
+
         if any(p in user_input for p in CONTINUE_PHRASES) and state.get("last_topic"):
             lt = state["last_topic"]
             pool = _active_pool(state["character"])
+            char = state.get("character", "обычный")
             if lt in pool:
                 extra = _pick(pool, lt, last_answers)
-                hint = CONTINUE_HINTS.get(lt, "")
+                extra = brain_mod.apply_template(extra, brain_mod.template_vars(state, profile))
+                extra = brain_mod.style_wrap_answer(extra, char)
+                prefix = brain_mod.style_continue_prefix(char)
+                ctx = brain_mod.context_from_recent(state)
+                hint = brain_mod.smart_continue_hint(state)
                 profile, notes = add_xp(profile, XP_CONTINUE)
-                text = f"Продолжаем про {TOPIC_NAMES.get(lt, lt)}. {extra}\n{hint}"
+                text = f"{prefix} {ctx}Про {TOPIC_NAMES.get(lt, lt)}. {extra}\n{hint}".strip()
                 if notes:
                     text += "\n" + "\n".join(notes)
                 return DialogResult(text, state, profile, topic=lt)
@@ -246,8 +269,11 @@ class DialogEngine:
         mood = find_mood(words)
         if mood:
             ans = _pick(MOOD_RESPONSES, mood, last_answers)
+            ans = brain_mod.apply_template(ans, brain_mod.template_vars(state, profile))
+            ans = brain_mod.style_wrap_answer(ans, state.get("character", "обычный"))
             profile, notes = add_xp(profile, XP_MOOD)
             state["last_topic"] = "настроение"
+            state.setdefault("entities", {})["mood"] = mood
             text = ans
             if notes:
                 text += "\n" + "\n".join(notes)
@@ -260,7 +286,10 @@ class DialogEngine:
             counts[topic] = counts.get(topic, 0) + 1
             state["topic_counts"] = counts
             pool = _active_pool(state["character"])
+            char = state.get("character", "обычный")
             ans = _pick(pool, topic, last_answers) if topic in pool else MODE_FALLBACKS["обычный"]
+            ans = brain_mod.apply_template(ans, brain_mod.template_vars(state, profile))
+            ans = brain_mod.style_wrap_answer(ans, char)
             profile, notes = add_xp(profile, XP_TOPIC)
             from chatgr.core.xp import check_progress_achievements
 
@@ -277,12 +306,15 @@ class DialogEngine:
         lt = state.get("last_topic")
         if lt:
             label = TOPIC_NAMES.get(lt, lt)
+            hint = brain_mod.smart_continue_hint(state)
             return DialogResult(
-                f"Не совсем понял. Говорили про {label} — «продолжи» или «помощь».",
+                f"Не совсем понял. Говорили про {label} — «продолжи» или «помощь». {hint}",
                 state,
                 profile,
             )
-        return DialogResult(MODE_FALLBACKS.get(char, MODE_FALLBACKS["обычный"]), state, profile)
+        fb = MODE_FALLBACKS.get(char, MODE_FALLBACKS["обычный"])
+        fb = brain_mod.style_wrap_answer(fb, char)
+        return DialogResult(fb, state, profile)
 
     def set_mode(self, state: dict, mode: str) -> DialogResult:
         state = {**default_state(), **state}

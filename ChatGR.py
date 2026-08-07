@@ -14,10 +14,10 @@ TEST_MODE = (
     or not sys.stdin.isatty()
 )
 
-# === ChatGR v0.7.5 ===
-# Scoring find_topic + всё из 0.7.0 (SQLite, КНБ, квесты, магазин)
+# === ChatGR v0.8.0 ===
+# Контекст, сущности, if-then, шаблоны, стиль режимов + scoring find_topic
 
-VERSION = "0.7.5"
+VERSION = "0.8.0"
 
 BASE_DIR = Path(__file__).parent
 HISTORY_FILE = BASE_DIR / "chat_history.json"
@@ -32,15 +32,15 @@ DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "chatgr_console.db"
 
 CHANGELOG_070 = (
-    "Что нового в 0.7.5:\n"
-    "  • Умный find_topic: scoring (фразы / биграммы / синонимы / корни / fuzzy)\n"
-    "  • Выбор лучшей темы по баллам, если кандидатов несколько\n"
+    "Что нового в 0.8.0:\n"
+    "  • Память диалога: recent 8 реплик + сущности (игра, танк, настроение, скука)\n"
+    "  • «продолжи/ещё» — умные цепочки вопросов + отсылка к твоим словам\n"
+    "  • if-then: плохое настроение + скука → предложить игру/тему\n"
+    "  • Шаблоны {name}, {last_topic_name}, {favorite_game}…\n"
+    "  • Режимы (весёлый/мемный/сарказм) сильнее влияют на стиль ответов\n"
     "\n"
-    "Из 0.7.0:\n"
-    "  • SQLite (data/chatgr_console.db) + миграция из JSON\n"
-    "  • Игра «камень-ножницы-бумага» (кнб)\n"
-    "  • Бустеры на 3 награды, случайные дневные + недельные квесты\n"
-    "  • Плагины: phrases + responses, pytest"
+    "Из 0.7.x:\n"
+    "  • Scoring find_topic, SQLite, КНБ, квесты, магазин, плагины"
 )
 
 # Локальные модули (рядом с ChatGR.py)
@@ -50,6 +50,11 @@ try:
 except ImportError:
     console_db = None
     console_fuzzy = None
+
+try:
+    import console_brain as brain
+except ImportError:
+    brain = None
 
 _db_conn = None
 _session_id = None
@@ -367,7 +372,7 @@ responses = {
         "Мне меньше года — я появился в 2026-м. Зато я быстро учусь. А ты в каком классе или сколько тебе лет?",
     ],
     "игра": [
-        "О, игры — это круто! Я бы сам поиграл, если бы мог. Какая у тебя любимая — Minecraft, Roblox, что-то ещё?",
+        "О, игры — это круто, {name}! Какая у тебя любимая — Minecraft, Roblox, или {favorite_game}?",
         "Игры — отличный способ отдохнуть. Ты больше любишь стратегии, шутеры или что-то спокойное?",
     ],
     "война": [
@@ -2028,8 +2033,14 @@ def set_topic(topic):
     return "\n".join(n for n in notes if n)
 
 
+def _template_context():
+    if brain is None:
+        return {}
+    return brain.template_vars(name, last_topic, TOPIC_NAMES, profile)
+
+
 def pick_response(key, pool):
-    """Выбирает ответ, стараясь не повторять предыдущий; + ответы из плагинов."""
+    """Выбирает ответ, стараясь не повторять предыдущий; + плагины + шаблоны + стиль режима."""
     options = list(pool.get(key) or [])
     if key in PLUGIN_RESPONSES:
         options = options + list(PLUGIN_RESPONSES[key])
@@ -2039,6 +2050,9 @@ def pick_response(key, pool):
     available = [o for o in options if o != last] or options
     choice = random.choice(available)
     LAST_BOT_ANSWERS[key] = choice
+    if brain is not None:
+        choice = brain.apply_template(choice, _template_context())
+        choice = brain.style_wrap_answer(choice, character)
     return choice
 
 
@@ -2060,6 +2074,8 @@ def track_user_message(user_input):
 
 def bot_reply(text, user_text="", use_name=False, topic=None):
     """Печатает ответ бота и сохраняет в историю."""
+    if brain is not None:
+        text = brain.apply_template(text, _template_context())
     hint = profile_memory_hint(topic) if user_text else ""
     if hint:
         text = f"{text}\n{hint}"
@@ -2069,6 +2085,9 @@ def bot_reply(text, user_text="", use_name=False, topic=None):
     if user_text:
         add_message(user_text, text, topic=topic)
         save_history()
+        if brain is not None:
+            brain.push_dialog("user", user_text, topic)
+            brain.push_dialog("bot", text, topic)
     return text
 
 
@@ -2077,14 +2096,20 @@ def wants_continue(user_input):
 
 
 def reply_continue(user_input):
-    hint = CONTINUE_HINTS.get(last_topic, "Расскажи, что именно тебя интересует?")
-    extra = pick_response(last_topic, get_active_responses())
+    """«продолжи/ещё» — контекст + цепочка вопросов + стиль режима."""
+    if not last_topic:
+        return bot_reply("Пока нет темы. Напиши, например: космос, игра, школа.", user_input)
     label = TOPIC_NAMES.get(last_topic, last_topic)
-    return bot_reply(
-        f"Продолжаем про {label}. {extra}\n{hint}",
-        user_input,
-        topic=last_topic,
-    )
+    extra = pick_response(last_topic, get_active_responses())
+    if brain is not None:
+        prefix = brain.style_continue_prefix(character)
+        ctx = brain.context_snippet_for_continue()
+        hint = brain.smart_continue_hint(last_topic, TOPIC_NAMES)
+        text = f"{prefix} {ctx}Про {label}. {extra}\n{hint}".strip()
+    else:
+        hint = CONTINUE_HINTS.get(last_topic, "Расскажи, что именно тебя интересует?")
+        text = f"Продолжаем про {label}. {extra}\n{hint}"
+    return bot_reply(text, user_input, topic=last_topic)
 
 
 def words_match_root(words, root):
@@ -2246,7 +2271,7 @@ def build_help_text():
         "  магазин — бустеры (3×), щит, доп. попытка",
         "  викторина | угадай число | кнб — мини-игры",
         "  играть — меню игр",
-        "  что нового — changelog 0.7.5",
+        "  что нового — changelog 0.8.0",
         "  помощь — этот список",
         "  сброс имени / очистить историю / сброс профиля",
         "  пока — выход",
@@ -2330,8 +2355,8 @@ print(f"=== ChatGR v{VERSION} ===")
 print(CHANGELOG_070)
 print()
 print("Команды: помощь | квесты | магазин | викторина | угадай число | кнб | что нового | пока")
-print("Фишки: SQLite, КНБ, бустеры×3, случайные квесты, fuzzy-темы, плагины-ответы")
-print("Память: «ещё» / «продолжи» / короткие «да» «ок» при активной теме\n")
+print("Фишки: контекст, сущности, if-then, шаблоны, scoring-темы, SQLite, КНБ, квесты")
+print("Память: «ещё» / «продолжи» / «да» «ок» + помнит игру/настроение из реплик\n")
 
 if name:
     greet = f"С возвращением, {name}!"
@@ -2367,6 +2392,9 @@ while True:
     session_messages += 1
     words = user_input.split()
     track_user_message(user_input)
+    # Сущности и контекст (0.8.0)
+    if brain is not None and user_input:
+        brain.apply_entities(brain.extract_entities(user_input, words, profile))
 
     if not user_input:
         bot_reply("Эй, клавиатура не кусается, напиши хоть буковку!", user_input)
@@ -2395,6 +2423,13 @@ while True:
             except Exception:
                 pass
         break
+
+    # if-then мини-правила (скука, настроение, «почему»)
+    if brain is not None:
+        rule_ans = brain.mini_rules(user_input, words, last_topic, character)
+        if rule_ans:
+            bot_reply(rule_ans, user_input, topic=last_topic)
+            continue
 
     if "статистика" in user_input:
         bot_reply(build_stats_text(), user_input)
@@ -2572,6 +2607,8 @@ while True:
 
     mood = find_mood(words)
     if mood:
+        if brain is not None:
+            brain.entities["mood"] = mood
         bot_reply(pick_response(mood, mood_responses), user_input, topic="настроение")
         mood_responses_count += 1
         found = True
@@ -2580,6 +2617,8 @@ while True:
         topic = find_topic(user_input, words)
         if topic:
             topic_bonus = set_topic(topic)
+            if brain is not None:
+                brain.entities["mentioned_topic_label"] = TOPIC_NAMES.get(topic, topic)
             text = pick_response(topic, get_active_responses())
             if topic_bonus:
                 text = f"{text}\n{topic_bonus}"
@@ -2589,16 +2628,31 @@ while True:
     if not found:
         if last_topic and user_input in SHORT_CONTEXT_REPLIES:
             label = TOPIC_NAMES.get(last_topic, last_topic)
-            bot_reply(
-                f"Понял! Мы всё ещё про {label}. Напиши «продолжи» — расскажу ещё.",
-                user_input,
-                topic=last_topic,
-            )
+            # short-reply = мягкое продолжение темы
+            if brain is not None and last_topic in responses:
+                extra = pick_response(last_topic, get_active_responses())
+                bot_reply(
+                    f"Ок, остаёмся на «{label}». {extra}",
+                    user_input,
+                    topic=last_topic,
+                )
+            else:
+                bot_reply(
+                    f"Понял! Мы всё ещё про {label}. Напиши «продолжи» — расскажу ещё.",
+                    user_input,
+                    topic=last_topic,
+                )
         elif last_topic:
             label = TOPIC_NAMES.get(last_topic, last_topic)
+            hint = ""
+            if brain is not None:
+                hint = " " + brain.smart_continue_hint(last_topic, TOPIC_NAMES)
             bot_reply(
-                f"Не совсем понял. Мы говорили про {label} — напиши «продолжи» или «помощь».",
+                f"Не совсем понял. Мы говорили про {label} — «продолжи» или «помощь».{hint}",
                 user_input,
             )
         else:
-            bot_reply(MODE_FALLBACKS.get(character, MODE_FALLBACKS["обычный"]), user_input)
+            fb = MODE_FALLBACKS.get(character, MODE_FALLBACKS["обычный"])
+            if brain is not None:
+                fb = brain.style_wrap_answer(fb, character)
+            bot_reply(fb, user_input)
