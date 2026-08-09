@@ -122,7 +122,7 @@ def format_help(state: dict) -> str:
         lines.append(f"  {group}: {', '.join(names)}")
     lines += [
         "",
-        "Команды: помощь, статистика, профиль, режим, играть, викторина, рекорды",
+        "Команды: помощь, профиль, память, забудь контекст, режим, играть, викторина",
         "XP за общение, игры и викторину.",
     ]
     return "\n".join(lines)
@@ -198,6 +198,18 @@ class DialogEngine:
 
         if user_input in ("помощь", "команды", "что ты умеешь"):
             return DialogResult(format_help(state), state, profile)
+
+        if brain_mod.is_memory_command(user_input):
+            return DialogResult(brain_mod.format_memory_text(state, profile), state, profile)
+
+        if brain_mod.is_forget_command(user_input):
+            state = brain_mod.clear_session_memory(state)
+            return DialogResult(
+                "Память сессии сброшена (сущности и последние реплики). "
+                "Профиль и XP на месте. Тема разговора можно начать заново.",
+                state,
+                profile,
+            )
 
         if user_input in ("мой профиль", "профиль", "покажи профиль"):
             return DialogResult(format_profile(state, profile), state, profile)

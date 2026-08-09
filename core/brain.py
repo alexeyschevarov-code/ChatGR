@@ -1,5 +1,5 @@
 """
-Rule-based мозг (контекст, сущности, if-then, шаблоны, стиль режимов).
+Rule-based мозг 0.8.5 (контекст, сущности/память, if-then, шаблоны).
 Общий модуль для package chatgr — без нейросетей.
 """
 from __future__ import annotations
@@ -9,6 +9,25 @@ import re
 from typing import Any
 
 from chatgr.core.content import TOPIC_NAMES
+
+COLORS = (
+    "красный", "синий", "зелёный", "зеленый", "жёлтый", "желтый", "чёрный", "черный",
+    "белый", "розовый", "фиолетовый", "оранжевый", "серый", "голубой",
+)
+PLATFORMS = {
+    "пк": "ПК", "комп": "ПК", "компьютер": "ПК", "pc": "ПК",
+    "телефон": "телефон", "андроид": "Android", "android": "Android", "ios": "iOS",
+    "айфон": "iOS", "playstation": "PlayStation", "пс5": "PlayStation",
+    "xbox": "Xbox", "switch": "Switch", "свитч": "Switch",
+}
+SCHOOL_SUBJECTS = (
+    "математика", "алгебра", "геометрия", "русский", "литература",
+    "английский", "история", "физика", "химия", "биология", "информатика",
+)
+WEATHER_WORDS = {
+    "дождь": "дождь", "снег": "снег", "солнечно": "солнечно", "солнце": "солнечно",
+    "жарко": "жарко", "холодно": "холодно", "облачно": "облачно",
+}
 
 TOPIC_CHAINS: dict[str, list[str]] = {
     "космос": [
@@ -49,19 +68,100 @@ MODE_CONTINUE_PREFIX = {
 }
 
 
+def _default_entities() -> dict[str, Any]:
+    return {
+        "mood": None,
+        "mentioned_game": None,
+        "mentioned_tank": None,
+        "boredom": False,
+        "last_user_snippet": None,
+        "favorite_color": None,
+        "platform": None,
+        "school_subject": None,
+        "city": None,
+        "weather": None,
+    }
+
+
 def ensure_state_brain(state: dict) -> dict:
     if "entities" not in state or not isinstance(state["entities"], dict):
-        state["entities"] = {
-            "mood": None,
-            "mentioned_game": None,
-            "mentioned_tank": None,
-            "boredom": False,
-            "last_user_snippet": None,
-        }
+        state["entities"] = _default_entities()
+    else:
+        for k, v in _default_entities().items():
+            state["entities"].setdefault(k, v)
     recent = list(state.get("recent_msgs") or [])
-    # recent_msgs may be list[str]; normalize to dialog if needed
     state["recent_msgs"] = recent[-8:]
     return state
+
+
+def clear_session_memory(state: dict) -> dict:
+    """Сброс entities + recent (профиль не трогаем)."""
+    state = ensure_state_brain(state)
+    state["entities"] = _default_entities()
+    state["recent_msgs"] = []
+    # last_topic оставляем — это «тема», не буфер; по желанию можно сбросить:
+    # state["last_topic"] = None
+    return state
+
+
+def is_memory_command(user_input: str) -> bool:
+    return user_input in (
+        "память", "что ты помнишь", "что помнишь", "покажи память",
+        "что ты запомнил", "что запомнил", "моя память",
+    )
+
+
+def is_forget_command(user_input: str) -> bool:
+    return user_input in (
+        "забудь контекст", "забудь память", "сброс контекста", "сброс памяти",
+        "очистить память", "очисти память",
+    )
+
+
+def format_memory_text(state: dict, profile: dict | None = None) -> str:
+    profile = profile or {}
+    ent = state.get("entities") or {}
+    lines = ["── Что я помню (сессия) ──", ""]
+    lines.append(f"Имя: {state.get('name') or '—'}")
+    lt = state.get("last_topic")
+    lines.append(f"Последняя тема: {TOPIC_NAMES.get(lt, lt) if lt else '—'}")
+    lines.append(f"Режим: {state.get('character') or 'обычный'}")
+    lines.append("")
+    lines.append("Сущности:")
+    mapping = (
+        ("mood", "Настроение"),
+        ("boredom", "Скука"),
+        ("mentioned_game", "Игра"),
+        ("mentioned_tank", "Танк"),
+        ("favorite_color", "Цвет"),
+        ("platform", "Платформа"),
+        ("school_subject", "Предмет"),
+        ("city", "Город"),
+        ("weather", "Погода"),
+    )
+    any_e = False
+    for k, title in mapping:
+        v = ent.get(k)
+        if k == "boredom":
+            if v:
+                lines.append(f"  • {title}: да")
+                any_e = True
+            continue
+        if v:
+            lines.append(f"  • {title}: {v}")
+            any_e = True
+    if not any_e:
+        lines.append("  (пусто)")
+    lines.append("")
+    recent = state.get("recent_msgs") or []
+    lines.append(f"Последние реплики ({len(recent)}):")
+    for u in recent[-5:]:
+        lines.append(f"  · {str(u)[:70]}")
+    if not recent:
+        lines.append("  (нет)")
+    lines.append("")
+    lines.append("«забудь контекст» — сбросить память сессии.")
+    return "\n".join(lines)
 
 
 def extract_entities(user_input: str, words: list[str], profile: dict | None = None) -> dict[str, Any]:
@@ -71,8 +171,13 @@ def extract_entities(user_input: str, words: list[str], profile: dict | None = N
         "mood": None,
         "mentioned_game": None,
         "mentioned_tank": None,
-        "boredom": False,
+        "boredom": None,
         "last_user_snippet": text[:80],
+        "favorite_color": None,
+        "platform": None,
+        "school_subject": None,
+        "city": None,
+        "weather": None,
     }
     if any(x in text for x in ("скучно", "скука", "нечего делать", "уныло", "тоска")):
         out["boredom"] = True
@@ -82,23 +187,46 @@ def extract_entities(user_input: str, words: list[str], profile: dict | None = N
             break
     m = re.search(r"(?:играю в|люблю игру|любимая игра|обожаю)\s+([a-zа-яё0-9_\-]{2,30})", text)
     if m:
-        out["mentioned_game"] = m.group(1).strip()
+        out["mentioned_game"] = m.group(1).strip()[:40]
     elif profile.get("favorite_game"):
         out["mentioned_game"] = str(profile["favorite_game"])[:40]
     for tank in ("т-34", "т34", "тигр", "шерман", "пантера"):
         if tank in text:
             out["mentioned_tank"] = tank
             break
+    m = re.search(r"(?:любимый\s+цвет|мой\s+цвет|цвет\s*[:—\-]?)\s*([a-zа-яё]{3,20})", text)
+    if m:
+        out["favorite_color"] = m.group(1).strip()
+    else:
+        for c in COLORS:
+            if c in words:
+                out["favorite_color"] = c
+                break
+    for key, label in PLATFORMS.items():
+        if key in text:
+            out["platform"] = label
+            break
+    for subj in SCHOOL_SUBJECTS:
+        if subj in text:
+            out["school_subject"] = subj
+            break
+    m = re.search(r"(?:живу в|из города|город)\s+([a-zа-яё\-]{2,30})", text)
+    if m:
+        out["city"] = m.group(1).strip()[:40]
+    for w, label in WEATHER_WORDS.items():
+        if w in text:
+            out["weather"] = label
+            break
     return out
 
 
 def merge_entities(state: dict, extracted: dict) -> None:
-    ent = state.setdefault("entities", {})
+    ent = state.setdefault("entities", _default_entities())
     for k, v in extracted.items():
         if v is None:
             continue
         if k == "boredom":
-            ent[k] = bool(v) or bool(ent.get("boredom"))
+            ent[k] = bool(v)
         else:
             ent[k] = v
 
@@ -117,6 +245,11 @@ def template_vars(state: dict, profile: dict | None = None) -> dict[str, str]:
         "mentioned_tank": str(ent.get("mentioned_tank") or "танк"),
         "mood": str(ent.get("mood") or "как обычно"),
         "hobby": str(profile.get("hobby") or "твоё хобби"),
+        "favorite_color": str(ent.get("favorite_color") or profile.get("favorite_color") or "твой цвет"),
+        "platform": str(ent.get("platform") or profile.get("game_platform") or "платформа"),
+        "school_subject": str(ent.get("school_subject") or "урок"),
+        "city": str(ent.get("city") or "город"),
+        "weather": str(ent.get("weather") or "погода"),
     }
 
 

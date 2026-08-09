@@ -1,5 +1,5 @@
 """
-Rule-based «мозг» ChatGR 0.8.0 — контекст, сущности, if-then, шаблоны, стиль режимов.
+Rule-based «мозг» ChatGR 0.8.5 — контекст, сущности (пакет A: память), if-then, шаблоны.
 Без нейросетей. Не трогает XP/игры напрямую.
 """
 from __future__ import annotations
@@ -9,13 +9,43 @@ import re
 from typing import Any
 
 # --- сущности сессии (обновляются снаружи) ---
-entities: dict[str, Any] = {
-    "mood": None,           # плохо / норм / хорошо …
+EMPTY_ENTITIES: dict[str, Any] = {
+    "mood": None,
     "mentioned_game": None,
     "mentioned_tank": None,
     "mentioned_topic_label": None,
     "last_user_snippet": None,
     "boredom": False,
+    "favorite_color": None,   # любимый цвет
+    "platform": None,         # пк / телефон / ps / xbox…
+    "school_subject": None,   # математика, русский…
+    "city": None,             # город
+    "weather": None,          # дождь / солнечно…
+}
+
+entities: dict[str, Any] = dict(EMPTY_ENTITIES)
+
+COLORS = (
+    "красный", "синий", "зелёный", "зеленый", "жёлтый", "желтый", "чёрный", "черный",
+    "белый", "розовый", "фиолетовый", "оранжевый", "серый", "голубой", "бирюзовый",
+)
+PLATFORMS = {
+    "пк": "ПК", "комп": "ПК", "компьютер": "ПК", "pc": "ПК", "windows": "ПК",
+    "телефон": "телефон", "андроид": "Android", "android": "Android", "ios": "iOS",
+    "айфон": "iOS", "playstation": "PlayStation", "пс5": "PlayStation", "пс4": "PlayStation",
+    "ps5": "PlayStation", "ps4": "PlayStation", "xbox": "Xbox", "switch": "Switch",
+    "свитч": "Switch", "нинтendo": "Switch",
+}
+SCHOOL_SUBJECTS = (
+    "математика", "матан", "алгебра", "геометрия", "русский", "литература",
+    "английский", "история", "физика", "химия", "биология", "информатика",
+    "география", "обществознание", "физкультура", "обж",
+)
+WEATHER_WORDS = {
+    "дождь": "дождь", "дождливо": "дождь", "снег": "снег", "снежно": "снег",
+    "солнце": "солнечно", "солнечно": "солнечно", "жара": "жарко", "жарко": "жарко",
+    "холодно": "холодно", "мороз": "холодно", "ветер": "ветрено", "облачно": "облачно",
+    "пасмурно": "пасмурно",
 }
 
 RECENT_DIALOG: list[dict[str, str]] = []  # {role, text, topic?}
@@ -105,16 +135,110 @@ def recent_user_texts(n: int = 6) -> list[str]:
 
 
 def reset_session_memory() -> None:
+    """Сброс памяти сессии (сущности + recent). Профиль JSON не трогает."""
     RECENT_DIALOG.clear()
-    for k in list(entities.keys()):
-        if k == "boredom":
-            entities[k] = False
-        else:
-            entities[k] = None
+    entities.clear()
+    entities.update(EMPTY_ENTITIES)
+
+
+def is_memory_command(user_input: str) -> bool:
+    return user_input in (
+        "память", "что ты помнишь", "что помнишь", "покажи память",
+        "что ты запомнил", "что запомнил", "моя память", "entities",
+    )
+
+
+def is_forget_command(user_input: str) -> bool:
+    return user_input in (
+        "забудь контекст", "забудь память", "сброс контекста", "сброс памяти",
+        "очистить память", "очисти память", "забудь всё что я сказал",
+        "forget context", "reset memory",
+    )
+
+
+def format_memory_text(
+    name: str | None,
+    last_topic: str | None,
+    topic_names: dict,
+    profile: dict | None = None,
+    character: str = "обычный",
+) -> str:
+    """Текст команды «что ты помнишь» / «память»."""
+    profile = profile or {}
+    lines = ["── Что я помню (сессия) ──", ""]
+    if name:
+        lines.append(f"Имя: {name}")
+    else:
+        lines.append("Имя: — (напиши «меня зовут …»)")
+    lines.append(f"Режим: {character}")
+    if last_topic:
+        lines.append(f"Последняя тема: {topic_names.get(last_topic, last_topic)}")
+    else:
+        lines.append("Последняя тема: —")
+
+    lines.append("")
+    lines.append("Сущности из разговора:")
+    labels = (
+        ("mood", "Настроение"),
+        ("boredom", "Скука"),
+        ("mentioned_game", "Игра"),
+        ("mentioned_tank", "Танк"),
+        ("favorite_color", "Цвет"),
+        ("platform", "Платформа"),
+        ("school_subject", "Предмет (школа)"),
+        ("city", "Город"),
+        ("weather", "Погода"),
+        ("mentioned_topic_label", "Метка темы"),
+        ("last_user_snippet", "Последняя фраза"),
+    )
+    any_ent = False
+    for key, title in labels:
+        val = entities.get(key)
+        if key == "boredom":
+            if val:
+                lines.append(f"  • {title}: да")
+                any_ent = True
+            continue
+        if val:
+            lines.append(f"  • {title}: {val}")
+            any_ent = True
+    if not any_ent:
+        lines.append("  (пока пусто — расскажи про игру, цвет, город…)")
+
+    lines.append("")
+    lines.append("Из анкеты (профиль):")
+    soft = (
+        ("favorite_game", "Любимая игра"),
+        ("hobby", "Хобби"),
+        ("favorite_color", "Цвет в профиле"),
+        ("game_platform", "Платформа в профиле"),
+        ("age", "Возраст"),
+    )
+    any_prof = False
+    for key, title in soft:
+        val = profile.get(key)
+        if val:
+            lines.append(f"  • {title}: {val}")
+            any_prof = True
+    if not any_prof:
+        lines.append("  (пусто — «анкета»)")
+
+    users = recent_user_texts(5)
+    lines.append("")
+    lines.append(f"Последние реплики ({len(RECENT_DIALOG)} в буфере):")
+    if users:
+        for u in users:
+            lines.append(f"  · {u[:70]}")
+    else:
+        lines.append("  (пока нет)")
+
+    lines.append("")
+    lines.append("«забудь контекст» — сбросить память сессии (профиль не трогает).")
+    return "\n".join(lines)
 
 
 def extract_entities(user_input: str, words: list[str], profile: dict | None = None) -> dict[str, Any]:
-    """Достаёт простые сущности из фразы (rule-based)."""
+    """Достаёт простые сущности из фразы (rule-based). Сохраняет старые, если новых нет."""
     text = (user_input or "").lower()
     profile = profile or {}
     out = dict(entities)
@@ -122,37 +246,88 @@ def extract_entities(user_input: str, words: list[str], profile: dict | None = N
     out["last_user_snippet"] = text[:80]
 
     # скука
-    if any(x in text for x in ("скучно", "скука", "нечего делать", "заеб", "уныло", "тоска")):
+    if any(x in text for x in ("скучно", "скука", "нечего делать", "уныло", "тоска")):
         out["boredom"] = True
-    else:
-        out["boredom"] = bool(out.get("boredom")) and any(
-            x in text for x in ("всё ещё", "все еще", "опять", "снова")
-        )
+    elif any(x in text for x in ("не скучно", "уже не скучно", "весело")):
+        out["boredom"] = False
 
-    # настроение-слова
+    # настроение
     for m in ("ужасно", "плохо", "грустно", "нормально", "норм", "хорошо", "отлично", "супер"):
         if m in words or m in text:
             out["mood"] = m
             break
 
-    # «играю в X» / «любимая игра X»
-    m = re.search(r"(?:играю в|люблю игру|любимая игра|обожаю)\s+([a-zа-яё0-9_\-]{2,30})", text)
+    # игра
+    m = re.search(
+        r"(?:играю в|люблю игру|любимая игра|обожаю(?:\s+игру)?)\s+([a-zа-яё0-9_\-]{2,30})",
+        text,
+    )
     if m:
-        out["mentioned_game"] = m.group(1).strip()
+        out["mentioned_game"] = m.group(1).strip()[:40]
     elif profile.get("favorite_game") and not out.get("mentioned_game"):
         out["mentioned_game"] = str(profile["favorite_game"])[:40]
 
     # танки
-    for tank in ("т-34", "т34", "тигр", "шерман", "panther", "пантера", " Abrams", "абрамс"):
-        if tank.replace(" ", "") in text.replace(" ", "") or tank in text:
+    for tank in ("т-34", "т34", "тигр", "шерман", "panther", "пантера", "абрамс"):
+        if tank in text.replace(" ", ""):
             out["mentioned_tank"] = tank
+            break
+
+    # цвет: «любимый цвет синий» / «цвет — зелёный»
+    m = re.search(
+        r"(?:любимый\s+цвет|мой\s+цвет|цвет\s*[:—\-]?)\s*([a-zа-яё]{3,20})",
+        text,
+    )
+    if m:
+        out["favorite_color"] = m.group(1).strip()
+    else:
+        for c in COLORS:
+            if c in words or f"цвет {c}" in text:
+                out["favorite_color"] = c
+                break
+    if not out.get("favorite_color") and profile.get("favorite_color"):
+        out["favorite_color"] = str(profile["favorite_color"])[:30]
+
+    # платформа
+    for key, label in PLATFORMS.items():
+        if key in text or key in words:
+            out["platform"] = label
+            break
+    if not out.get("platform") and profile.get("game_platform"):
+        out["platform"] = str(profile["game_platform"])[:30]
+
+    # школьный предмет
+    m = re.search(
+        r"(?:предмет|урок|по\s+предмету)\s+([a-zа-яё]{3,20})",
+        text,
+    )
+    if m and m.group(1) in SCHOOL_SUBJECTS:
+        out["school_subject"] = m.group(1)
+    else:
+        for subj in SCHOOL_SUBJECTS:
+            if subj in text:
+                out["school_subject"] = subj
+                break
+
+    # город: «живу в X» / «город X»
+    m = re.search(r"(?:живу в|из города|город)\s+([a-zа-яё\-]{2,30})", text)
+    if m:
+        out["city"] = m.group(1).strip()[:40]
+
+    # погода
+    for w, label in WEATHER_WORDS.items():
+        if w in text:
+            out["weather"] = label
             break
 
     return out
 
 
 def apply_entities(new: dict[str, Any]) -> None:
-    entities.update(new)
+    for k, v in new.items():
+        if v is None and k != "boredom":
+            continue
+        entities[k] = v
 
 
 def template_vars(
@@ -168,6 +343,8 @@ def template_vars(
     game = entities.get("mentioned_game") or profile.get("favorite_game") or "твоя игра"
     tank = entities.get("mentioned_tank") or "танк"
     mood = entities.get("mood") or "как обычно"
+    color = entities.get("favorite_color") or profile.get("favorite_color") or "твой цвет"
+    platform = entities.get("platform") or profile.get("game_platform") or "твоя платформа"
     return {
         "name": name or "друг",
         "last_topic_name": label or "эту тему",
@@ -176,6 +353,11 @@ def template_vars(
         "mentioned_tank": str(tank),
         "mood": str(mood),
         "hobby": str(profile.get("hobby") or "твоё хобби"),
+        "favorite_color": str(color),
+        "platform": str(platform),
+        "school_subject": str(entities.get("school_subject") or "урок"),
+        "city": str(entities.get("city") or "твой город"),
+        "weather": str(entities.get("weather") or "погода"),
     }
 
 

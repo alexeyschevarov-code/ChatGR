@@ -14,10 +14,10 @@ TEST_MODE = (
     or not sys.stdin.isatty()
 )
 
-# === ChatGR v0.8.0 ===
-# Контекст, сущности, if-then, шаблоны, стиль режимов + scoring find_topic
+# === ChatGR v0.8.5 ===
+# Пакет A: память — сущности, «что ты помнишь», «забудь контекст»
 
-VERSION = "0.8.0"
+VERSION = "0.8.5"
 
 BASE_DIR = Path(__file__).parent
 HISTORY_FILE = BASE_DIR / "chat_history.json"
@@ -32,15 +32,13 @@ DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "chatgr_console.db"
 
 CHANGELOG_070 = (
-    "Что нового в 0.8.0:\n"
-    "  • Память диалога: recent 8 реплик + сущности (игра, танк, настроение, скука)\n"
-    "  • «продолжи/ещё» — умные цепочки вопросов + отсылка к твоим словам\n"
-    "  • if-then: плохое настроение + скука → предложить игру/тему\n"
-    "  • Шаблоны {name}, {last_topic_name}, {favorite_game}…\n"
-    "  • Режимы (весёлый/мемный/сарказм) сильнее влияют на стиль ответов\n"
+    "Что нового в 0.8.5 (пакет A — память):\n"
+    "  • Больше сущностей: цвет, платформа, предмет, город, погода\n"
+    "  • Команда «память» / «что ты помнишь»\n"
+    "  • «забудь контекст» — сброс памяти сессии (профиль не трогает)\n"
     "\n"
-    "Из 0.7.x:\n"
-    "  • Scoring find_topic, SQLite, КНБ, квесты, магазин, плагины"
+    "Из 0.8.0:\n"
+    "  • recent 8, if-then, шаблоны, стиль режимов, scoring find_topic"
 )
 
 # Локальные модули (рядом с ChatGR.py)
@@ -2271,7 +2269,9 @@ def build_help_text():
         "  магазин — бустеры (3×), щит, доп. попытка",
         "  викторина | угадай число | кнб — мини-игры",
         "  играть — меню игр",
-        "  что нового — changelog 0.8.0",
+        "  память / что ты помнишь — сущности сессии",
+        "  забудь контекст — сброс памяти сессии",
+        "  что нового — changelog 0.8.5",
         "  помощь — этот список",
         "  сброс имени / очистить историю / сброс профиля",
         "  пока — выход",
@@ -2354,9 +2354,9 @@ if not TEST_MODE:
 print(f"=== ChatGR v{VERSION} ===")
 print(CHANGELOG_070)
 print()
-print("Команды: помощь | квесты | магазин | викторина | угадай число | кнб | что нового | пока")
-print("Фишки: контекст, сущности, if-then, шаблоны, scoring-темы, SQLite, КНБ, квесты")
-print("Память: «ещё» / «продолжи» / «да» «ок» + помнит игру/настроение из реплик\n")
+print("Команды: помощь | память | забудь контекст | квесты | магазин | викторина | кнб | пока")
+print("Фишки: память сущностей, контекст, if-then, шаблоны, scoring-темы, SQLite, квесты")
+print("Память: «что ты помнишь» | «забудь контекст» | «продолжи»\n")
 
 if name:
     greet = f"С возвращением, {name}!"
@@ -2459,8 +2459,24 @@ while True:
         bot_reply(build_help_text(), user_input)
         continue
 
-    if user_input in ("что нового", "changelog", "новости версии", "что нового в 0.7"):
+    if user_input in ("что нового", "changelog", "новости версии", "что нового в 0.7", "что нового в 0.8"):
         bot_reply(CHANGELOG_070, user_input)
+        continue
+
+    if brain is not None and brain.is_memory_command(user_input):
+        bot_reply(
+            brain.format_memory_text(name, last_topic, TOPIC_NAMES, profile, character),
+            user_input,
+        )
+        continue
+
+    if brain is not None and brain.is_forget_command(user_input):
+        brain.reset_session_memory()
+        bot_reply(
+            "Память сессии сброшена (сущности и буфер реплик). "
+            "Профиль, XP и монеты на месте. Можно начать разговор заново.",
+            user_input,
+        )
         continue
 
     # Короткие ответы продолжают последнюю тему

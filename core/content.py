@@ -1,7 +1,7 @@
 """Константы и контент (общие для консоли и Telegram)."""
 from __future__ import annotations
 
-VERSION = "0.8.0"
+VERSION = "0.8.5"
 
 XP_PER_LEVEL = 100
 XP_TOPIC = 2
