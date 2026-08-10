@@ -14,10 +14,10 @@ TEST_MODE = (
     or not sys.stdin.isatty()
 )
 
-# === ChatGR v0.8.5 ===
-# Пакет A: память — сущности, «что ты помнишь», «забудь контекст»
+# === ChatGR v0.9.0 ===
+# Разговор: цепочки тем, if-then, умный fallback + память 0.8.5
 
-VERSION = "0.8.5"
+VERSION = "0.9.0"
 
 BASE_DIR = Path(__file__).parent
 HISTORY_FILE = BASE_DIR / "chat_history.json"
@@ -32,13 +32,14 @@ DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "chatgr_console.db"
 
 CHANGELOG_070 = (
-    "Что нового в 0.8.5 (пакет A — память):\n"
-    "  • Больше сущностей: цвет, платформа, предмет, город, погода\n"
-    "  • Команда «память» / «что ты помнишь»\n"
-    "  • «забудь контекст» — сброс памяти сессии (профиль не трогает)\n"
+    "Что нового в 0.9.0:\n"
+    "  • Цепочки «продолжи» для многих тем (без повтора одного вопроса)\n"
+    "  • Больше if-then: устал, праздник, баг/ошибка, погода+город\n"
+    "  • 3 коротких «да/ок» подряд → предложить сменить тему\n"
+    "  • Умный fallback с идеями тем\n"
+    "  • Больше синонимов в scoring find_topic\n"
     "\n"
-    "Из 0.8.0:\n"
-    "  • recent 8, if-then, шаблоны, стиль режимов, scoring find_topic"
+    "Из 0.8.x: память, сущности, шаблоны, SQLite, квесты, КНБ"
 )
 
 # Локальные модули (рядом с ChatGR.py)
@@ -2130,16 +2131,24 @@ _SCORE_FUZZY = 15
 
 # Синонимы тем (дополнение к topic_roots / PHRASE_TO_TOPIC)
 _TOPIC_SYNONYMS = {
-    "космос": ("вселенная", "галактика", "марс", "юпитер", "nasa", "мкс"),
-    "код": ("кодинг", "программирование", "разработка", "скриптик"),
-    "игра": ("гейминг", "геймер", "плей", "игровой"),
-    "майнкрафт": ("майн", "кубики", "крафт"),
-    "фильм": ("кино", "кинотеатр", "блокбастер"),
-    "сериалы": ("сериалчик", "нетфликс", "netflix"),
-    "еда": ("кушать", "перекус", "завтрак", "ужин"),
-    "футбол": ("гол", "чемпионат"),
-    "животные": ("кот", "пёс", "пес", "щенок", "котёнок"),
-    "музыка": ("песня", "трек", "альбом", "концерт"),
+    "космос": ("вселенная", "галактика", "марс", "юпитер", "nasa", "мкс", "орбита", "спутник"),
+    "код": ("кодинг", "программирование", "разработка", "скриптик", "баг", "гитхаб", "github"),
+    "игра": ("гейминг", "геймер", "плей", "игровой", "стим", "steam", "роблокс"),
+    "майнкрафт": ("майн", "кубики", "крафт", "minecraft"),
+    "фильм": ("кино", "кинотеатр", "блокбастер", "премьера"),
+    "сериалы": ("сериалчик", "нетфликс", "netflix", "эпизод", "сезон"),
+    "еда": ("кушать", "перекус", "завтрак", "ужин", "пицца", "бургер", "суши"),
+    "футбол": ("гол", "чемпионат", "месси", "мяч"),
+    "животные": ("кот", "пёс", "пес", "щенок", "котёнок", "питомец"),
+    "музыка": ("песня", "трек", "альбом", "концерт", "плейлист"),
+    "школа": ("урок", "домашка", "учитель", "контрольная", "класс"),
+    "технологии": ("гаджет", "смартфон", "айфон", "android", "робот"),
+    "ютуб": ("ютубер", "youtube", "стрим", "ролик"),
+    "мемы": ("мемас", "мемчик", "рофл", "лол"),
+    "путешествия": ("отпуск", "поездка", "туризм", "чемодан"),
+    "погода": ("дождь", "снег", "жара", "мороз", "туман"),
+    "сон": ("выспаться", "бессонница", "храп", "будильник"),
+    "спорт": ("тренировка", "зал", "пробежка", "спортзал"),
 }
 
 
@@ -2271,7 +2280,7 @@ def build_help_text():
         "  играть — меню игр",
         "  память / что ты помнишь — сущности сессии",
         "  забудь контекст — сброс памяти сессии",
-        "  что нового — changelog 0.8.5",
+        "  что нового — changelog 0.9.0",
         "  помощь — этот список",
         "  сброс имени / очистить историю / сброс профиля",
         "  пока — выход",
@@ -2355,7 +2364,7 @@ print(f"=== ChatGR v{VERSION} ===")
 print(CHANGELOG_070)
 print()
 print("Команды: помощь | память | забудь контекст | квесты | магазин | викторина | кнб | пока")
-print("Фишки: память сущностей, контекст, if-then, шаблоны, scoring-темы, SQLite, квесты")
+print("Фишки 0.9.0: цепочки тем, if-then, умный fallback, память, scoring, SQLite")
 print("Память: «что ты помнишь» | «забудь контекст» | «продолжи»\n")
 
 if name:
@@ -2424,8 +2433,10 @@ while True:
                 pass
         break
 
-    # if-then мини-правила (скука, настроение, «почему»)
+    # if-then мини-правила (скука, устал, баг, праздник…)
     if brain is not None:
+        if user_input not in SHORT_CONTEXT_REPLIES:
+            brain.note_short_reply(False)
         rule_ans = brain.mini_rules(user_input, words, last_topic, character)
         if rule_ans:
             bot_reply(rule_ans, user_input, topic=last_topic)
@@ -2643,8 +2654,15 @@ while True:
 
     if not found:
         if last_topic and user_input in SHORT_CONTEXT_REPLIES:
+            if brain is not None:
+                brain.note_short_reply(True)
+                # 3 коротких подряд — if-then предложит смену темы
+                rule2 = brain.mini_rules(user_input, words, last_topic, character)
+                if rule2 and brain.short_reply_streak >= brain.SHORT_STREAK_LIMIT:
+                    brain.note_short_reply(False)  # сброс после срабатывания
+                    bot_reply(rule2, user_input, topic=last_topic)
+                    continue
             label = TOPIC_NAMES.get(last_topic, last_topic)
-            # short-reply = мягкое продолжение темы
             if brain is not None and last_topic in responses:
                 extra = pick_response(last_topic, get_active_responses())
                 bot_reply(
@@ -2659,6 +2677,8 @@ while True:
                     topic=last_topic,
                 )
         elif last_topic:
+            if brain is not None:
+                brain.note_short_reply(False)
             label = TOPIC_NAMES.get(last_topic, last_topic)
             hint = ""
             if brain is not None:
@@ -2668,7 +2688,10 @@ while True:
                 user_input,
             )
         else:
-            fb = MODE_FALLBACKS.get(character, MODE_FALLBACKS["обычный"])
             if brain is not None:
+                brain.note_short_reply(False)
+                fb = brain.smart_fallback_line(None)
                 fb = brain.style_wrap_answer(fb, character)
+            else:
+                fb = MODE_FALLBACKS.get(character, MODE_FALLBACKS["обычный"])
             bot_reply(fb, user_input)

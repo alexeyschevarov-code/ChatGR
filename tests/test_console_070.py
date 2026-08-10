@@ -30,7 +30,7 @@ def bot():
 
 
 def test_version(bot):
-    assert bot["VERSION"] == "0.8.5"
+    assert bot["VERSION"] == "0.9.0"
 
 
 def test_add_xp_and_booster(bot):

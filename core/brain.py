@@ -280,6 +280,12 @@ def mini_rules(user_input: str, words: list[str], state: dict) -> str | None:
         )
     if bored and not bad:
         return "Скучно? «викторина», «угадай число» или тема: космос, код, игры?"
+    if any(w in text for w in ("устал", "устала", "нет сил", "вымотан")):
+        return "Похоже, сил мало. Лёгкая тема (музыка, мемы) или просто коротко — как удобнее."
+    if any(w in text for w in ("ошибка", "баг", "traceback", "не работает", "сломалось")):
+        return "Похоже на баг: прочитай ошибку, что менял последним, перезапуск. Можешь кинуть суть."
+    if any(w in text for w in ("день рождения", "праздник", "новый год")):
+        return "Поздравляю! 🎉 Лёгкая тема или викторина «на удачу»?"
     lt = state.get("last_topic")
     if lt and any(p in text for p in ("почему", "зачем", "объясни")):
         return (
@@ -296,7 +302,10 @@ def smart_continue_hint(state: dict) -> str:
     ent = state.get("entities") or {}
     chain = TOPIC_CHAINS.get(lt)
     if chain:
-        q = random.choice(chain)
+        prev = state.get("_last_chain_q")
+        options = [q for q in chain if q != prev] or list(chain)
+        q = random.choice(options)
+        state["_last_chain_q"] = q
         if ent.get("mentioned_game") and lt in ("игра", "майнкрафт"):
             q = f"Ты говорил про {ent['mentioned_game']}. {q}"
         if ent.get("mentioned_tank") and lt in ("танк", "война"):
