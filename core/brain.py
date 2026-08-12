@@ -118,6 +118,41 @@ def is_forget_command(user_input: str) -> bool:
     )
 
 
+def is_advice_command(user_input: str) -> bool:
+    text = (user_input or "").lower().strip()
+    if text in ("что посоветуешь", "посоветуй", "совет", "подскажи", "дай совет", "advice"):
+        return True
+    return any(p in text for p in ("что посоветуешь", "дай совет", "посоветуй"))
+
+
+def give_advice(state: dict, profile: dict | None = None) -> str:
+    """Совет по last_topic + entities (упрощённо для package)."""
+    import random as _r
+
+    lt = state.get("last_topic")
+    ent = state.get("entities") or {}
+    label = TOPIC_NAMES.get(lt, lt) if lt else None
+    tips = {
+        "школа": "Разбей учёбу на 25 минут + пауза. Сложное — сначала.",
+        "код": "Читай ошибку снизу вверх; чини минимальный пример.",
+        "игра": "Смени жанр на вечер, если застрял.",
+        "космос": "Начни с Луны/Марса, не со «всей вселенной».",
+        "сон": "За час до сна приглуши экран.",
+    }
+    lines = ["── Совет ──", ""]
+    if lt and lt in tips:
+        lines.append(f"Про «{label}»: {tips[lt]}")
+    else:
+        lines.append("Выбери одно маленькое действие на 10 минут — или назови тему.")
+    if ent.get("school_subject"):
+        lines.append(f"Предмет «{ent['school_subject']}»: 15 минут фокуса.")
+    if ent.get("city") and ent.get("weather"):
+        lines.append(f"В {ent['city']} сейчас {ent['weather']} — учти в планах.")
+    lines.append("")
+    lines.append("Ещё: «продолжи», «память».")
+    return "\n".join(lines)
+
+
 def format_memory_text(state: dict, profile: dict | None = None) -> str:
     profile = profile or {}
     ent = state.get("entities") or {}
@@ -280,6 +315,16 @@ def mini_rules(user_input: str, words: list[str], state: dict) -> str | None:
         )
     if bored and not bad:
         return "Скучно? «викторина», «угадай число» или тема: космос, код, игры?"
+    if any(w in text for w in ("экзамен", "контрольная", "зачёт", "зачет", "егэ", "огэ", "сессия")):
+        return (
+            "Понял, учёба давит. 25 минут повторения + пауза. "
+            "Могу по «школе» или «что посоветуешь». Игры — потом."
+        )
+    if any(w in text for w in ("обидели", "поругались", "поссорились", "ссора", "буллинг")):
+        return (
+            "Жаль. Можно выговориться или тихая тема (музыка, космос). "
+            "Если опасно — доверенный взрослый."
+        )
     if any(w in text for w in ("устал", "устала", "нет сил", "вымотан")):
         return "Похоже, сил мало. Лёгкая тема (музыка, мемы) или просто коротко — как удобнее."
     if any(w in text for w in ("ошибка", "баг", "traceback", "не работает", "сломалось")):

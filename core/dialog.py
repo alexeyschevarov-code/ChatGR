@@ -122,7 +122,7 @@ def format_help(state: dict) -> str:
         lines.append(f"  {group}: {', '.join(names)}")
     lines += [
         "",
-        "Команды: помощь, профиль, память, забудь контекст, режим, играть, викторина",
+        "Команды: помощь, профиль, память, что посоветуешь, забудь контекст, режим, викторина",
         "XP за общение, игры и викторину.",
     ]
     return "\n".join(lines)
@@ -209,6 +209,14 @@ class DialogEngine:
                 "Профиль и XP на месте. Тема разговора можно начать заново.",
                 state,
                 profile,
+            )
+
+        if brain_mod.is_advice_command(user_input):
+            return DialogResult(
+                brain_mod.give_advice(state, profile),
+                state,
+                profile,
+                topic=state.get("last_topic"),
             )
 
         if user_input in ("мой профиль", "профиль", "покажи профиль"):
