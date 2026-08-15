@@ -193,5 +193,5 @@ def migrate_json_files(
         result["migrated"] = True
 
     meta_set(conn, "migrated_at", datetime.now().isoformat(timespec="seconds"))
-    meta_set(conn, "schema_version", "0.7.5")
+    meta_set(conn, "schema_version", "1.0.0")
     return result
