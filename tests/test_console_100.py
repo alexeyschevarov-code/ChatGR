@@ -1,5 +1,5 @@
 """
-Тесты ChatGR 1.0.0 — критичные системы (стабилизация).
+Тесты ChatGR 1.0.3 — критичные системы (стабилизация).
 Запуск: pytest tests/ -q
 """
 from __future__ import annotations
@@ -31,8 +31,8 @@ def bot():
 
 # ── версия / уровни / XP / ачивки ──────────────────────────────────────────
 
-def test_version_is_1_0_0(bot):
-    assert bot["VERSION"] == "1.0.0"
+def test_version_is_1_0_3(bot):
+    assert bot["VERSION"] == "1.0.3"
 
 
 def test_level_from_xp(bot):
@@ -232,3 +232,67 @@ def test_old_profile_keys_merge(bot):
 def test_resolve_shop_aliases(bot):
     assert bot["resolve_shop_key"]("2x_xp") == "2x_xp"
     assert bot["resolve_shop_key"]("щит серии") == "streak_shield"
+
+
+def _is_youtube(text: str) -> bool:
+    t = (text or "").lower()
+    return "ютуб" in t or "youtube" in t
+
+
+def test_guess_sets_last_topic_game_and_continue(bot):
+    bot["last_topic"] = "ютуб"
+    bot["start_guess_game"]("угадай число")
+    assert bot["last_topic"] == "игра"
+    bot["stop_game"]("стоп")
+    assert bot["last_topic"] == "игра"
+    text = bot["reply_continue"]("продолжи")
+    assert not _is_youtube(text)
+    assert "игр" in text.lower() or "игра" in text.lower()
+
+
+def test_quiz_and_rps_set_last_topic_game(bot):
+    bot["last_topic"] = "ютуб"
+    bot["start_quiz_game"]("викторина")
+    assert bot["last_topic"] == "игра"
+    bot["stop_game"]("стоп")
+    assert bot["last_topic"] == "игра"
+
+    bot["last_topic"] = "ютуб"
+    bot["start_rps_game"]("кнб")
+    assert bot["last_topic"] == "игра"
+    bot["stop_game"]("стоп")
+    assert bot["last_topic"] == "игра"
+
+
+def test_continue_eshcho_after_game_is_games(bot):
+    bot["last_topic"] = "ютуб"
+    bot["start_guess_game"]("угадай число")
+    bot["stop_game"]("стоп")
+    assert bot["wants_continue"]("ещё")
+    text = bot["reply_continue"]("ещё")
+    assert not _is_youtube(text)
+    assert "игр" in text.lower() or "игра" in text.lower()
+
+
+def test_scare_boo_does_not_continue_youtube(bot):
+    bot["last_topic"] = "ютуб"
+    assert bot["is_scare_input"]("бу")
+    text = bot["handle_scare"]("бу")
+    assert not _is_youtube(text)
+    assert bot["last_topic"] != "ютуб"
+    cont = bot["reply_continue"]("продолжи")
+    assert not _is_youtube(cont)
+
+
+def test_forget_clears_last_topic_keeps_xp_name(bot):
+    bot["name"] = "Лёша"
+    bot["profile"]["xp"] = 42
+    bot["last_topic"] = "ютуб"
+    bot["session_topics"].add("ютуб")
+    assert bot["brain"].is_forget_command("забудь контекст")
+    bot["forget_dialog_context"]()
+    assert bot["last_topic"] is None
+    assert bot["name"] == "Лёша"
+    assert bot["profile"]["xp"] == 42
+    text = bot["reply_continue"]("продолжи")
+    assert not _is_youtube(text)

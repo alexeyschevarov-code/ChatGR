@@ -1,4 +1,4 @@
-"""Устаревший файл — см. test_console_100.py (1.0.0). Оставлен для совместимости."""
+"""Устаревший файл — см. test_console_100.py (1.0.3). Оставлен для совместимости."""
 from __future__ import annotations
 
 import importlib.util
@@ -30,7 +30,7 @@ def bot():
 
 
 def test_version(bot):
-    assert bot["VERSION"] == "1.0.0"
+    assert bot["VERSION"] == "1.0.3"
 
 
 def test_add_xp_and_booster(bot):

@@ -88,6 +88,32 @@ def _pick(pool: dict, key: str, last_answers: dict) -> str:
     return choice
 
 
+def _set_game_topic(state: dict) -> None:
+    """После мини-игры тема = «игра», не YouTube/космос."""
+    state["last_topic"] = "игра"
+    counts = dict(state.get("topic_counts") or {})
+    if "игра" not in counts:
+        counts["игра"] = 0
+    state["topic_counts"] = counts
+
+
+SCARE_PHRASES = {
+    "бу", "буу", "бууу", "бу!", "boo", "пугаю", "напугаю",
+    "ку-ку", "куку", "ку ку", "испуг",
+}
+
+SCARE_REPLIES = [
+    "Ааа! Не пугай, я всего лишь бот… хотя тигр внутри есть.",
+    "Ой! Испугался. Ладно, отыгрались — во что играем дальше: «угадай число» или «викторина»?",
+    "Бу! Сам напугался. Давай лучше сыграем, а не пугать друг друга.",
+]
+
+
+def is_scare_input(user_input: str) -> bool:
+    t = (user_input or "").strip().lower()
+    return t in SCARE_PHRASES or t.rstrip("!.") in SCARE_PHRASES
+
+
 def format_profile(state: dict, profile: dict) -> str:
     lines = ["── Твой профиль ──", ""]
     if state.get("name"):
@@ -171,7 +197,8 @@ class DialogEngine:
         if gstate:
             if user_input in ("стоп", "выход", "хватит"):
                 state["game_state"] = None
-                return DialogResult("Игра окончена.", state, profile)
+                _set_game_topic(state)
+                return DialogResult("Игра окончена.", state, profile, topic="игра")
             if gstate.get("type") == "quiz":
                 opts = QuizGame.options(gstate)
                 choice = QuizGame.parse_choice(user_input, opts)
@@ -185,15 +212,21 @@ class DialogEngine:
                     )
                 new_g, text, profile, _, finished = QuizGame.answer(gstate, choice, profile)
                 state["game_state"] = new_g
+                if finished or new_g is None:
+                    _set_game_topic(state)
                 return DialogResult(
                     text,
                     state,
                     profile,
+                    topic="игра" if (finished or new_g is None) else None,
                     keyboard=None if finished else "quiz",
                     quiz_options=None if finished else QuizGame.options(new_g) if new_g else None,
                 )
             new_g, text, profile, _ = GuessGame.handle(gstate, user_input, profile)
             state["game_state"] = new_g
+            if new_g is None:
+                _set_game_topic(state)
+                return DialogResult(text, state, profile, topic="игра")
             return DialogResult(text, state, profile)
 
         if user_input in ("помощь", "команды", "что ты умеешь"):
@@ -246,23 +279,37 @@ class DialogEngine:
 
         if user_input in ("угадай число", "угадай"):
             state["game_state"] = start_guess()
+            _set_game_topic(state)
             return DialogResult(
                 "Загадал число 1–100. 10 попыток. Пиши число. «стоп» — выход.",
                 state,
                 profile,
+                topic="игра",
             )
 
         if user_input in QUIZ_START_EXACT or any(p in user_input for p in QUIZ_START_PHRASES):
             state["game_state"] = start_quiz()
+            _set_game_topic(state)
             text = QuizGame.current_question(state["game_state"])
             opts = QuizGame.options(state["game_state"])
-            return DialogResult(text + "\n\nЖми кнопку:", state, profile, keyboard="quiz", quiz_options=opts)
+            return DialogResult(
+                text + "\n\nЖми кнопку:",
+                state,
+                profile,
+                topic="игра",
+                keyboard="quiz",
+                quiz_options=opts,
+            )
 
         if "меня зовут" in user_input:
             rest = user_input.split("меня зовут", 1)[1].strip(" .,!?")
             if rest:
                 state["name"] = rest.split()[0].capitalize()
                 return DialogResult(f"Приятно, {state['name']}! Запомнил.", state, profile)
+
+        if is_scare_input(user_input):
+            state["last_topic"] = None
+            return DialogResult(random.choice(SCARE_REPLIES), state, profile)
 
         # if-then (скука + настроение и т.п.)
         rule = brain_mod.mini_rules(user_input, words, state)
@@ -347,9 +394,17 @@ class DialogEngine:
         state = {**default_state(), **state}
         profile = {**default_profile(), **profile}
         state["game_state"] = start_quiz()
+        _set_game_topic(state)
         text = QuizGame.current_question(state["game_state"])
         opts = QuizGame.options(state["game_state"])
-        return DialogResult(text + "\n\nЖми кнопку:", state, profile, keyboard="quiz", quiz_options=opts)
+        return DialogResult(
+            text + "\n\nЖми кнопку:",
+            state,
+            profile,
+            topic="игра",
+            keyboard="quiz",
+            quiz_options=opts,
+        )
 
     def quiz_callback(self, state: dict, profile: dict, choice: int) -> DialogResult:
         state = {**default_state(), **state}
@@ -359,10 +414,13 @@ class DialogEngine:
             return DialogResult("Викторина не активна. Напиши «викторина».", state, profile)
         new_g, text, profile, _, finished = QuizGame.answer(gstate, choice, profile)
         state["game_state"] = new_g
+        if finished or new_g is None:
+            _set_game_topic(state)
         return DialogResult(
             text,
             state,
             profile,
+            topic="игра" if (finished or new_g is None) else None,
             keyboard=None if finished else "quiz",
             quiz_options=None if finished else (QuizGame.options(new_g) if new_g else None),
         )

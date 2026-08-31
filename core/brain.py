@@ -95,12 +95,12 @@ def ensure_state_brain(state: dict) -> dict:
 
 
 def clear_session_memory(state: dict) -> dict:
-    """Сброс entities + recent (профиль не трогаем)."""
+    """Сброс entities, recent и last_topic (профиль/XP не трогаем)."""
     state = ensure_state_brain(state)
     state["entities"] = _default_entities()
     state["recent_msgs"] = []
-    # last_topic оставляем — это «тема», не буфер; по желанию можно сбросить:
-    # state["last_topic"] = None
+    state["last_topic"] = None
+    state["topic_counts"] = {}
     return state
 
 

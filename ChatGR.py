@@ -14,10 +14,10 @@ TEST_MODE = (
     or not sys.stdin.isatty()
 )
 
-# === ChatGR v1.0.0 ===
-# Первая стабильная версия: без LLM, полный стек 0.5–0.9, полировка
+# === ChatGR v1.0.3 ===
+# Патч: last_topic после игр, «бу», сброс памяти сессии
 
-VERSION = "1.0.0"
+VERSION = "1.0.3"
 
 BASE_DIR = Path(__file__).parent
 HISTORY_FILE = BASE_DIR / "chat_history.json"
@@ -32,6 +32,11 @@ DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "chatgr_console.db"
 
 CHANGELOG_TEXT = (
+    "── ChatGR 1.0.3 ──\n"
+    "  • После мини-игры «продолжи»/«ещё»/«память» — тема «игра», не YouTube\n"
+    "  • «бу» / «пугаю» / «ку-ку» — не продолжают прошлую тему\n"
+    "  • «забудь контекст» сбрасывает last_topic (XP и профиль на месте)\n"
+    "\n"
     "── ChatGR 1.0.0 — стабильный релиз ──\n"
     "\n"
     "Это первая «официальная» версия консольного бота на правилах (без нейросети).\n"
@@ -1494,15 +1499,17 @@ def format_profile_text():
 
 
 def profile_memory_hint(topic=None):
-    """Иногда вспоминает интересы из профиля."""
+    """Иногда вспоминает интересы из профиля — только если совпадает текущая тема."""
     if random.random() > 0.3:
         return ""
+    if not topic:
+        return ""
     hints = []
-    if profile["favorite_game"] and topic in ("игра", "майнкрафт", None):
+    if profile.get("favorite_game") and topic in ("игра", "майнкрафт"):
         hints.append(f"Кстати, ты говорил, что любишь {profile['favorite_game']}.")
-    if profile["hobby"]:
+    if profile.get("hobby") and topic == "хобби":
         hints.append(f"Помню, твоё хобби — {profile['hobby']}.")
-    if profile["favorite_topic"] and topic == profile["favorite_topic"]:
+    if profile.get("favorite_topic") and topic == profile["favorite_topic"]:
         label = TOPIC_NAMES.get(topic, topic)
         hints.append(f"Это твоя любимая тема — {label}!")
     return random.choice(hints) if hints else ""
@@ -1619,6 +1626,52 @@ def note_game_played():
     return "\n".join(n for n in notes if n)
 
 
+def mark_game_topic():
+    """После мини-игры текущая тема — «игра», не YouTube/космос."""
+    global last_topic
+    if "игра" in responses:
+        last_topic = "игра"
+        session_topics.add("игра")
+    else:
+        last_topic = "игра"
+    if brain is not None:
+        brain.entities["mentioned_topic_label"] = TOPIC_NAMES.get("игра", "игра")
+
+
+SCARE_PHRASES = {
+    "бу", "буу", "бууу", "бу!", "boo", "пугаю", "напугаю",
+    "ку-ку", "куку", "ку ку", "испуг",
+}
+
+SCARE_REPLIES = [
+    "Ааа! Не пугай, я всего лишь бот… хотя тигр внутри есть.",
+    "Ой! Испугался. Ладно, отыгрались — во что играем дальше: «угадай число» или «викторина»?",
+    "Бу! Сам напугался. Давай лучше сыграем, а не пугать друг друга.",
+]
+
+
+def is_scare_input(user_input):
+    t = (user_input or "").strip().lower()
+    return t in SCARE_PHRASES or t.rstrip("!.") in SCARE_PHRASES
+
+
+def handle_scare(user_input):
+    """Пугалка: не продолжать YouTube/тему. last_topic сбрасываем."""
+    global last_topic
+    last_topic = None
+    return bot_reply(random.choice(SCARE_REPLIES), user_input)
+
+
+def forget_dialog_context():
+    """«забудь контекст»: сброс last_topic и сессии. Имя/XP/монеты не трогаем."""
+    global last_topic
+    last_topic = None
+    session_topics.clear()
+    LAST_BOT_ANSWERS.clear()
+    if brain is not None:
+        brain.reset_session_memory()
+
+
 def start_game_menu(user_input):
     text = (
         "── Мини-игры ChatGR ──\n\n"
@@ -1645,10 +1698,12 @@ def start_guess_game(user_input):
         "max_attempts": max_a,
     }
     note_game_played()
+    mark_game_topic()
     bot_reply(
         f"Загадал число от 1 до 100. У тебя {max_a} попыток.\n"
         "Пиши число. «стоп» — выйти из игры.",
         user_input,
+        topic="игра",
     )
 
 
@@ -1662,11 +1717,13 @@ def start_rps_game(user_input):
     global game_state
     game_state = {"type": "rps", "round": 0, "wins": 0, "max_rounds": 3}
     note_game_played()
+    mark_game_topic()
     bot_reply(
         "Камень-ножницы-бумага — 3 раунда!\n"
         "Пиши: камень / ножницы / бумага (или 1/2/3).\n"
         "«стоп» — выйти.",
         user_input,
+        topic="игра",
     )
 
 
@@ -1710,7 +1767,8 @@ def handle_rps_input(user_input):
         else:
             parts.append(add_xp(3))
             parts.append("Нужно 2 из 3 — попробуй ещё: «кнб».")
-        bot_reply("\n".join(p for p in parts if p), user_input)
+        mark_game_topic()
+        bot_reply("\n".join(p for p in parts if p), user_input, topic="игра")
         return True
     bot_reply(
         f"{result}\nРаунд {game_state['round']}/{game_state['max_rounds']}. "
@@ -1723,7 +1781,8 @@ def handle_rps_input(user_input):
 def stop_game(user_input):
     global game_state
     game_state = None
-    bot_reply("Игра окончена. Возвращаемся в обычный чат!", user_input)
+    mark_game_topic()
+    bot_reply("Игра окончена. Возвращаемся в обычный чат!", user_input, topic="игра")
 
 
 def start_quiz_game(user_input):
@@ -1736,11 +1795,13 @@ def start_quiz_game(user_input):
         "score": 0,
     }
     note_game_played()
+    mark_game_topic()
     first = questions[0]["q"]
     bot_reply(
         f"Викторина ChatGR — {len(questions)} вопросов!\n"
         f"Отвечай цифрой (1, 2, 3) или текстом.\n\nВопрос 1:\n{first}",
         user_input,
+        topic="игра",
     )
 
 
@@ -1797,10 +1858,12 @@ def handle_quiz_input(user_input):
         if record:
             extra = "\nНовый рекорд викторины!"
         xp_text = "\n".join(x for x in xp_bits + ach_notes if x)
+        mark_game_topic()
         bot_reply(
             f"{feedback}\n\nВикторина окончена! Счёт: {score} из {total}. 🎉{extra}"
             + (f"\n{xp_text}" if xp_text else ""),
             user_input,
+            topic="игра",
         )
         return True
     n = game_state["index"] + 1
@@ -1851,15 +1914,22 @@ def handle_game_input(user_input):
         save_profile()
         extra = "\nНовый рекорд по попыткам!" if record else ""
         notes = "\n".join(x for x in [xp_text, coin_text, quest_text] + ach_notes if x)
+        mark_game_topic()
         bot_reply(
             f"Верно! Это {secret}. Угадал за {tries} попыток. 🎉{extra}"
             + (f"\n{notes}" if notes else ""),
             user_input,
+            topic="игра",
         )
         return True
     if left <= 0:
         game_state = None
-        bot_reply(f"Попытки кончились. Загаданное число было {secret}.", user_input)
+        mark_game_topic()
+        bot_reply(
+            f"Попытки кончились. Загаданное число было {secret}.",
+            user_input,
+            topic="игра",
+        )
         return True
     hint = "меньше" if guess > secret else "больше"
     bot_reply(f"Моё число {hint}! Осталось попыток: {left}.", user_input)
@@ -2083,6 +2153,9 @@ def track_user_message(user_input):
 
 def bot_reply(text, user_text="", use_name=False, topic=None):
     """Печатает ответ бота и сохраняет в историю."""
+    global last_topic
+    if topic and topic in responses:
+        last_topic = topic
     if brain is not None:
         text = brain.apply_template(text, _template_context())
     hint = profile_memory_hint(topic) if user_text else ""
@@ -2279,7 +2352,7 @@ def build_help_text():
         "",
         f"── Команды ChatGR {VERSION} ──",
         "  помощь — этот список",
-        "  что нового — changelog 1.0.0",
+        "  что нового — changelog 1.0.3",
         "  статистика | история | тема",
         "  режим [обычный|весёлый|мемный|сарказм]",
         "  анкета | мой профиль | достижения | рекорды",
@@ -2489,12 +2562,16 @@ while True:
         continue
 
     if brain is not None and brain.is_forget_command(user_input):
-        brain.reset_session_memory()
+        forget_dialog_context()
         bot_reply(
             "Память сессии сброшена (сущности и буфер реплик). "
             "Профиль, XP и монеты на месте. Можно начать разговор заново.",
             user_input,
         )
+        continue
+
+    if is_scare_input(user_input):
+        handle_scare(user_input)
         continue
 
     if brain is not None and brain.is_advice_command(user_input):
